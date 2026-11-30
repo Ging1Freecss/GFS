@@ -1,0 +1,200 @@
+syntax = "proto3";
+
+package gfs_master;
+
+enum MasterStatus {
+  MASTER_OK = 0;
+  MASTER_NOT_FOUND = 1;
+  MASTER_ALREADY_EXISTS = 2;
+  MASTER_INVALID_PATH = 3;
+  MASTER_NO_CHUNKSERVERS = 4;
+  MASTER_INTERNAL_ERROR = 5;
+}
+
+// ------- Namespace Operations --------
+
+message CreateFileRequest {
+  string path = 1;
+  int64 replication_factor = 2;
+}
+
+message CreateFileReply {
+  MasterStatus status = 1;
+  string error_message = 2;
+}
+
+// ------- Read Path Metadata -----------
+
+message GetFileChunksRequest {
+  string path = 1;
+  uint64 start_chunk_index = 2;
+
+  // count tells the master how many consecutive
+  // chunks metadata to return starting from
+  // chunk index
+  uint32 count = 3;
+}
+
+message ChunkLocation {
+  uint64 chunk_index = 1;
+  uint64 chunk_handle = 2;
+  uint64 chunk_version = 3;
+  repeated string replica_endpoints = 4;
+}
+
+message GetFileChunksReply {
+  MasterStatus status = 1;
+  string error_message = 2;
+  repeated ChunkLocation chunks = 3;
+}
+
+// ------------ Write / Append Lease & Placement -------
+
+message GetWriteLeaseRequest {
+  string path = 1;
+  uint64 chunk_index = 2;
+
+  /*
+    create_if_missing = true
+    Give client the lease for chunk_index,
+    and if it doesn't exist yet, create the
+    chunk first
+
+    create_if_missing = false
+    Only give client the lease if chunk_index
+    already exists; otherwise fail with
+    MASTER_NOT_FOUND
+  */
+  bool create_if_missing = 3;
+}
+
+message GetWriteLeaseReply {
+  MasterStatus status = 1;
+  string error_message = 2;
+  uint64 chunk_handle = 3;
+  uint64 chunk_version = 4;
+  string primary_endpoint = 5;
+  repeated string secondary_endpoint = 6;
+
+  // when to expire its cache lease entry
+  // so it does'nt keep sending writes to an old
+  // primary after 60sec lease ends
+
+  // master returns remaining millisecond
+  int64 lease_ttl_ms = 7;
+}
+
+// --------- Chunkserver Heartbeat & Cluster Health -------
+
+message ChunkReport {
+  uint64 chunk_handle = 1;
+  uint64 chunk_version = 2;
+  uint64 chunk_size = 3;
+}
+
+message HeartbeatRequest {
+  string server_id = 1;
+  string endpoint = 2; // advertised host:port
+
+  // which rack the server lives in so
+  // placement policy can spread the 3
+  // replicas across different racks
+  string rack_id = 3;
+
+  // remaining local disk space , the master
+  // uses this for creattion and rebalancing
+  uint64 disk_free_bytes = 4;
+
+  // on startup/reconnect (is_full_report = true)
+  // the chunkserver scan its ChunkStore directory and
+  // reports all (chunk_handle,chunk_version,chunk_size)
+  // entries it has on disk
+
+  // master rebuilds its chunk_handle -> replicas map
+  // and catch any stale replicas (reported_version < master_version)
+
+  // on routine 2s heartbeats (is_full_report = false):
+  // chunks is
+  // 1. empty chunks -> total valid when nothing changes
+  //    renews the 60s lease for every chunk in lease_extend_handles
+
+  // 2. a delta (recent changes):
+  //    only chunks whose chunk_size or chunk_version changes since the last
+  //    heartbeat
+
+  // 3. garbage collection, chunkserver picks a small slice
+  //    of its local chunks in round robin order and put them
+  //    in chunks
+  bool is_full_report = 5;
+
+  repeated ChunkReport chunks = 6;
+
+  // chunkserver put its chunk handle for which it is primary
+  repeated uint64 lease_extend_handles = 7;
+}
+
+// re-replication and rebalancing
+// tell the chunkserver the destination to copy a chunk
+// directly from a healthy peer
+message CloneCommand {
+  uint64 chunk_handle = 1;
+  uint64 target_version = 2;
+  string source_endpoint = 3; // healthy replica to copy from
+}
+
+message HeartbeatReply {
+
+  // true if master accepted
+  bool acknowledges = 1;
+
+  // confirms which handles from HeartbeatRequest.lease_extend_handles
+  // had their 60s lease extended
+
+  // if chunkserver ask to extend chunk 42 but it is missing
+  // so it knows the lease was lost/revoked and immediately
+  // stop accepting writes for 42
+  repeated uint64 extended_lease_handles = 2;
+
+  // any chunk from HeartbeatRequest.chunks that is orphaned
+  // or stale is listed here Chunkserver  deletes
+  // chunk_<handle>.data and chunk_<handle>.meta
+  repeated uint64 delete_chunk_handles = 3;
+
+  // tell the chunkserver to copy from a healthy peer
+  repeated CloneCommand clone_commands = 4;
+}
+
+// all of these RPC runs on control_grpc_context_
+service MasterService {
+
+  /*
+    Direction: Client -> Master
+    Creates a new file entry in the Master's
+    namespace table
+  */
+  rpc CreateFile(CreateFileRequest) returns (CreateFileReply);
+
+  /*
+    Direction: Client -> Master
+    Read-path lookup, Returns chunk handles
+    and replica location for a range of chunks
+    (supports batching/prefetching multiple
+    adjacent chunks in one RPC)
+  */
+  rpc GetFileChunks(GetFileChunksRequest) returns (GetFileChunksReply);
+
+  /*
+    Client -> Master
+    Looks up (or allocates, if create_if_missing = true)
+    the chunk, grants a 60s lease to a Primary if
+    none is active, bumps chunk_version and returns the
+    primary + secondaries
+  */
+  rpc GetWriteLease(GetWriteLeaseRequest) returns (GetWriteLeaseReply);
+
+  /*
+    Chunkserver -> Master
+    Health Check, lease extension and GC (every 2sec)
+  */
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatReply);
+}

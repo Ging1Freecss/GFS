@@ -1,0 +1,206 @@
+syntax = "proto3";
+
+package gfs_chunkserver;
+
+enum MutationStatus {
+  MUTATION_OK = 0;
+  NOT_LEASE_HOLDER = 1; // lease expired or server is not primary
+  STALE_VERSION = 2;    // chunk_version mismatch (zombie primary/ stale read)
+  BUFFER_EXPIRED = 3;   // data_id evicted from MutationDataCache(LRU bufffer
+  REPLICA_FAILED = 4;   // one or more secondaries failed during ApplyMutation
+  CHUNK_FULL_RETRY_NEXT = 5; // RecordAppend exceeded CHUNK_SIZE, padded to max
+  CHUNK_NOT_FOUND = 6;
+  IO_ERROR = 7;
+  INVALID_ARGUMENT = 8;
+}
+
+// ---------- Pipelined data flow (data_grpc_context)------
+
+/*
+    PushHeader is not inside the dataslice stream,instead
+    the client serialise PushHeader to bytes and attaches
+    it to client initial metadata:
+
+    "x-gfs-push-header-bin"   (must be lowercase and end in "-bin")
+    -bin is a special suffix that tells gRPC to automatically encode
+    and decode the binary data
+*/
+message PushHeader {
+  string data_id = 1;     // client-unique ID, e.g. "<client_id>_<seq>"
+  uint64 total_bytes = 2; // total payload size expected
+  repeated string forward_chain = 3; // remaining hops, e.g. ["S2", "S3"]
+}
+
+// Sent via client initial metadata key "x-gfs-push-header-bin" (PushHeader
+// serialized), while the stream itself carries pure 64 KB payload slices.
+message DataSlice {
+  bytes payload = 1; // up to 64 KB per slice
+}
+
+message PushAck {
+  // true only after current chunkserver buffered data_id in lru buffer
+  // and all downstream chunkservers in chain return true
+  bool ok = 1;
+  string error_message = 2;
+}
+
+// ---------- Direct Reads (data_grpc_context_) ----------
+
+message ReadChunkRequest {
+  uint64 chunk_handle = 1;
+  uint64 chunk_version = 2; // verified against .meta to block stale reads
+  uint64 offset = 3;
+  uint64 length = 4;
+}
+
+message ReadChunkSlice {
+  bytes payload = 1; // up to 64 KB per slice
+}
+
+// ---------- Steps 4-7: Commit & Replication Control (control_grpc_context_)
+
+// ------------- Standard write
+
+message CommitWriteRequest {
+  uint64 chunk_handle = 1;
+  uint64 chunk_version = 2;
+
+  // reference the payload already push into bufer
+  string data_id = 3;
+
+  // client chosen bytes offset within the chunk
+  uint64 offset = 4;
+  uint64 length = 5;
+}
+
+message CommitWriteReply {
+  MutationStatus status = 1;
+  string error_message = 2;
+}
+
+// -------- Append write ----
+
+message CommitRecordAppendRequest {
+  uint64 chunk_handle = 1;
+  uint64 chunk_version = 2;
+
+  // reference the payload already push into bufer
+  string data_id = 3;
+
+  /*
+    primary chooses the offset,
+    length must be <= (CHUNK_SIZE/4) (16mb for 64mb) to bound padding waste
+  */
+  uint64 length = 4; // no offset: Primary picks it
+}
+
+message CommitRecordAppendReply {
+  MutationStatus status = 1;
+  string error_message = 2;
+  uint64 assigned_offset = 3; // valid when status == MUTATION_OK
+}
+
+// ---------- Primary tell the secondary replica to write to disk ----
+
+enum MutationOpType {
+
+  // standard write
+  OP_WRITE = 0;
+
+  // record append at the exact offset chooses by primary
+  OP_APPEND_AT_OFFSET = 1;
+
+  // data_id is empty, pad chunk_handle with
+  // zeros up to CHUNK_SIZE and update .meta
+  // checksums
+  OP_PAD_TO_MAX = 2;
+}
+
+message ApplyMutationRequest {
+  MutationOpType op_type = 1;
+  uint64 chunk_handle = 2;
+  uint64 chunk_version = 3;
+
+  /*
+    primary assigned monotonic increasing
+    number per chunk, secondaries buffer
+    out of order chunk , and write to
+    disk strictly in serial order per
+    serial number
+  */
+  uint64 serial_number = 4;
+  string data_id = 5; // empty for OP_PAD_TO_MAX
+
+  uint64 offset = 6;
+  uint64 length = 7;
+}
+
+message ApplyMutationReply {
+  MutationStatus status = 1;
+  string error_message = 2;
+}
+
+// ---------- Master -> Chunkserver Lease Version Bump (control_grpc_context_)
+
+message UpdateChunkVersionRequest {
+  uint64 chunk_handle = 1;
+
+  /*
+    new version incremented by master when granting a
+    new lease, chunkserver must fsync this to chunk_<handle>.meta
+    before replying ok
+  */
+  uint64 new_version = 2;
+
+  bool create_if_missing = 3; // true when Master just allocated a new chunk
+}
+
+message UpdateChunkVersionReply {
+  MutationStatus status = 1;
+  string error_message = 2;
+}
+
+service ChunkserverService {
+  // Data plane (route to data_grpc_context_)
+
+  /*
+    Direction : CLient -> S1 -> S2 -> S3 (pipelined chain)
+    stream data slices into MutationCache while
+    simultaneously forwarding to the next hop
+  */
+  rpc PushData(stream DataSlice) returns (PushAck);
+
+  /*
+    Direction: replica stream to client
+    verifies chunk_version and 64kb  checksum
+  */
+  rpc ReadChunk(ReadChunkRequest) returns (stream ReadChunkSlice);
+
+  // Control plane (route to control_grpc_context_)
+
+  /*
+    Direction: Client -> Primary
+    only for standard Write
+    validates lease/version/data_id, assigns
+    serial_number, writes locally, and fans out ApplyMutation to Secondaries.
+  */
+  rpc CommitWrite(CommitWriteRequest) returns (CommitWriteReply);
+
+  // client -> primary
+  // commit for append write
+  rpc CommitRecordAppend(CommitRecordAppendRequest)
+      returns (CommitRecordAppendReply);
+
+  // primary -> secondary
+  // write/append: executes mutation on disk
+  rpc ApplyMutation(ApplyMutationRequest) returns (ApplyMutationReply);
+
+  /*
+   Direction: Master -> Each Live Replica
+   Called during GetWriteLease before replying to Client
+   ,
+   ensuring offline replicas keep an older version and are caught as stale.
+ */
+  rpc UpdateChunkVersion(UpdateChunkVersionRequest)
+      returns (UpdateChunkVersionReply);
+}

@@ -1,0 +1,18 @@
+{
+  "protobuf-support.protols": {
+    "args": [
+      "-i",
+      "/home/hp/vcpkg/installed/x64-linux/include",
+      "-i",
+      "/home/hp/Projects/GFS/proto"
+    ]
+  },
+  "files.autoSave": "onFocusChange",
+  "clangd.arguments": [
+    "-j=8",
+    "--background-index",
+    "--background-index-priority=low",
+    "--pch-storage=memory"
+  ],
+  "cmake.parallelJobs": 8
+}

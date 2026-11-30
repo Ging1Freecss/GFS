@@ -1,0 +1,37 @@
+# Build Artifacts & CMake
+build/
+build*/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+Makefile
+compile_commands.json
+CMakeUserPresets.json
+
+# Dependencies & Package Managers
+vcpkg_installed/
+
+# C/C++ Compiler & Tooling
+*.o
+*.a
+*.so
+*.dylib
+.cache/
+.clangd/
+
+# Logs
+logs/
+*.log
+
+# Python Cache & Bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# OS & Editor Backups
+.DS_Store
+*.swp
+*~
+*.bak

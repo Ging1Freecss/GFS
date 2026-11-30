@@ -1,0 +1,4 @@
+CompileFlags:
+  CompilationDatabase: build
+  Add:
+    - -DAGRPC_BOOST_ASIO

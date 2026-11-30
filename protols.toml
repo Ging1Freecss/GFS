@@ -1,0 +1,8 @@
+[config]
+include_paths = [
+    "/home/hp/Projects/GFS/proto",
+    "/home/hp/Projects/GFS",
+    "/home/hp/vcpkg/installed/x64-linux/include",
+    "build/vcpkg_installed/x64-linux/include",
+    "proto"
+]
