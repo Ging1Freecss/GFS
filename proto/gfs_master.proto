@@ -90,6 +90,7 @@ message ChunkReport {
   uint64 chunk_handle = 1;
   uint64 chunk_version = 2;
   uint64 chunk_size = 3;
+  bool is_corrupted = 4;
 }
 
 message HeartbeatRequest {

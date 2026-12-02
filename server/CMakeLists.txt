@@ -9,4 +9,5 @@ target_link_libraries(server
     proto_lib
     asio-grpc::asio-grpc
     Boost::asio
+    absl::crc32c
 )

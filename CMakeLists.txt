@@ -9,6 +9,7 @@ find_package(Protobuf CONFIG REQUIRED)
 find_package(gRPC CONFIG REQUIRED)
 find_package(asio-grpc CONFIG REQUIRED)
 find_package(Boost REQUIRED COMPONENTS asio)
+find_package(absl CONFIG REQUIRED)
 
 include_directories(${CMAKE_SOURCE_DIR}/include)
 

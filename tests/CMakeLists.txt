@@ -19,6 +19,7 @@ target_link_libraries(greeter_test
     Boost::asio
     GTest::gtest
     GTest::gtest_main
+    absl::crc32c
 )
 
 include(GoogleTest)
