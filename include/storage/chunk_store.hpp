@@ -48,6 +48,13 @@ struct ChunkMeta {
   std::vector<check_sum_type> check_sums{};
   bool is_currupted = false;
 };
+
+struct ChunkSummary {
+  chunk_handle_type chunk_handle{0};
+  chunk_version_type chunk_version{0};
+  chunk_size_type chunk_size{0};
+  bool is_corrupted{false};
+};
 class ChunkStore {
 
 private:
@@ -100,6 +107,11 @@ public:
   auto read_at(chunk_handle_type chunk_handle, chunk_version_type chunk_version,
                std::uint64_t offset, std::uint64_t length)
       -> std::expected<std::string, StorageError>;
+
+  auto delete_chunk(chunk_handle_type chunk_handle)
+      -> std::expected<void, StorageError>;
+
+  [[nodiscard]] auto list_chunks() const -> std::vector<ChunkSummary>;
 
   auto get_data_file_path(chunk_handle_type chunk_handle)
       -> std::filesystem::path {
@@ -211,8 +223,7 @@ inline auto ChunkStore::write_at(chunk_handle_type chunk_handle,
       meta.check_sums[first_block] = absl::ComputeCrc32c(buffer);
 
       std::fstream file_writer{get_data_file_path(chunk_handle),
-                               std::ios::in | std::ios::out |
-                                   std::ios::binary};
+                               std::ios::in | std::ios::out | std::ios::binary};
       if (!file_writer.is_open()) {
         meta.check_sums[first_block] = old_crc;
         return std::unexpected<StorageError>(StorageError::IoError);
@@ -295,16 +306,14 @@ inline auto ChunkStore::write_at(chunk_handle_type chunk_handle,
           continue;
         }
 
-        meta.check_sums[i] =
-            absl::ComputeCrc32c(data.substr(data_idx, B));
+        meta.check_sums[i] = absl::ComputeCrc32c(data.substr(data_idx, B));
         data_idx += B;
       }
 
       file_reader.close();
 
       std::fstream file_writer{get_data_file_path(chunk_handle),
-                               std::ios::in | std::ios::out |
-                                   std::ios::binary};
+                               std::ios::in | std::ios::out | std::ios::binary};
       if (!file_writer.is_open()) {
         meta = old_meta;
         return std::unexpected<StorageError>(StorageError::IoError);
@@ -360,12 +369,18 @@ inline auto ChunkStore::append(chunk_handle_type chunk_handle,
 
   auto it = chunks_table_.find(chunk_handle);
 
-  if (it != chunks_table_.end()) {
+  if (it == chunks_table_.end()) {
     return std::unexpected<StorageError>(StorageError::ChunkNotFound);
   }
 
   ChunkMeta &meta = it->second;
+  if (meta.is_currupted) {
+    return std::unexpected<StorageError>(StorageError::MetaCorrupted);
+  }
 
+  if (meta.chunk_version != chunk_version) {
+    return std::unexpected<StorageError>(StorageError::StaleVersion);
+  }
   if (meta.chunk_size + data.size() > config_.chunk_size_bytes_) {
     return std::unexpected<StorageError>(StorageError::ChunkFull);
   }
@@ -382,7 +397,10 @@ inline auto ChunkStore::update_version(chunk_handle_type chunk_handle,
                                        chunk_version_type chunk_version,
                                        bool create_if_missing)
     -> std::expected<void, StorageError> {
-  if (create_if_missing) {
+
+  auto it = chunks_table_.find(chunk_handle);
+
+  if (create_if_missing && it == chunks_table_.end()) {
 
     ChunkMeta meta;
     meta.chunk_size = 0;
@@ -403,14 +421,21 @@ inline auto ChunkStore::update_version(chunk_handle_type chunk_handle,
     std::ofstream data_file(get_data_file_path(chunk_handle),
                             std::ios::out |
                                 std::ios::noreplace); // create the data file
+    if (!data_file.is_open()) {
+      std::error_code rm_ec;
+      std::filesystem::remove(get_meta_file_path(chunk_handle), rm_ec);
+      return std::unexpected<StorageError>(StorageError::IoError);
+    }
     chunks_table_.insert({chunk_handle, meta});
     return {};
   }
 
-  auto it = chunks_table_.find(chunk_handle);
-
   if (it == chunks_table_.end())
     return std::unexpected(StorageError::ChunkNotFound);
+
+  if (it->second.is_currupted) {
+    return std::unexpected<StorageError>(StorageError::MetaCorrupted);
+  }
 
   chunk_version_type old_chunk_version = it->second.chunk_version;
   it->second.chunk_version = chunk_version;
@@ -432,16 +457,54 @@ inline auto ChunkStore::pad_to_max(chunk_handle_type chunk_handle,
     return std::unexpected<StorageError>(StorageError::ChunkNotFound);
   }
 
+  if (it->second.is_currupted)
+    return std::unexpected{StorageError::MetaCorrupted};
+
   if (it->second.chunk_version != chunk_version) {
     return std::unexpected<StorageError>(StorageError::StaleVersion);
   }
 
-  if (it->second.chunk_size == config_.chunk_size_bytes_) {
-    return std::unexpected<StorageError>(StorageError::ChunkFull);
+  if (it->second.chunk_size >= config_.chunk_size_bytes_) {
+    return {};
   }
 
   return pad_zeros_internal(it->second, chunk_handle,
                             config_.chunk_size_bytes_);
+}
+
+inline auto ChunkStore::delete_chunk(chunk_handle_type chunk_handle)
+    -> std::expected<void, StorageError> {
+  auto it = chunks_table_.find(chunk_handle);
+  if (it == chunks_table_.end()) {
+    return std::unexpected<StorageError>(StorageError::ChunkNotFound);
+  }
+
+  std::error_code data_ec;
+  std::filesystem::remove(get_data_file_path(chunk_handle), data_ec);
+
+  std::error_code meta_ec;
+  std::filesystem::remove(get_meta_file_path(chunk_handle), meta_ec);
+
+  if (data_ec || meta_ec) {
+    return std::unexpected<StorageError>(StorageError::IoError);
+  }
+
+  chunks_table_.erase(it);
+  return {};
+}
+
+inline auto ChunkStore::list_chunks() const -> std::vector<ChunkSummary> {
+  std::vector<ChunkSummary> reports;
+  reports.reserve(chunks_table_.size());
+  for (const auto &[handle, meta] : chunks_table_) {
+    reports.push_back(ChunkSummary{
+        .chunk_handle = handle,
+        .chunk_version = meta.chunk_version,
+        .chunk_size = meta.chunk_size,
+        .is_corrupted = meta.is_currupted,
+    });
+  }
+  return reports;
 }
 
 inline auto ChunkStore::pad_zeros_internal(ChunkMeta &meta,
