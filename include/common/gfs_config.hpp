@@ -11,21 +11,21 @@ public:
   std::size_t chunk_size_bytes_;
   std::size_t checksum_block_size_bytes_;
   std::size_t max_record_append_bytes_;
-  std::chrono::seconds lease_timeout_;
-  std::chrono::seconds heartbeat_interval_;
-  std::chrono::seconds dead_server_timeout_;
+  std::chrono::milliseconds lease_timeout_;
+  std::chrono::milliseconds heartbeat_interval_;
+  std::chrono::milliseconds dead_server_timeout_;
   std::size_t replication_factor_;
   std::size_t mutation_cache_max_bytes_;
-  std::chrono::seconds mutation_cache_ttl_;
+  std::chrono::milliseconds mutation_cache_ttl_;
 
   GfsConfig(std::size_t chunk_size_bytes = (64 * mb_1),
             std::size_t checksum_block_size_bytes = (64 * kb_1),
-            std::chrono::seconds lease_timeout = std::chrono::seconds{60},
-            std::chrono::seconds heartbeat_interval = std::chrono::seconds(2),
-            std::chrono::seconds dead_server_timeout = std::chrono::seconds(10),
+            std::chrono::milliseconds lease_timeout = std::chrono::seconds{60},
+            std::chrono::milliseconds heartbeat_interval = std::chrono::seconds(2),
+            std::chrono::milliseconds dead_server_timeout = std::chrono::seconds(10),
             std::size_t replication_factor = 3,
             std::size_t mutation_cache_max_bytes = (256 * mb_1),
-            std::chrono::seconds mutation_cache_ttl = std::chrono::seconds(60))
+            std::chrono::milliseconds mutation_cache_ttl = std::chrono::seconds(60))
       : chunk_size_bytes_{chunk_size_bytes},
         checksum_block_size_bytes_{checksum_block_size_bytes},
         lease_timeout_(lease_timeout), heartbeat_interval_(heartbeat_interval),

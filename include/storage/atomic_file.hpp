@@ -6,7 +6,6 @@
 #include <expected>
 #include <filesystem>
 #include <fstream>
-#include <istream>
 #include <ostream>
 #include <unistd.h>
 #include <vector>
