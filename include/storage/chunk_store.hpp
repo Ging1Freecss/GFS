@@ -6,6 +6,7 @@
 #include "storage/error.hpp"
 #include <absl/crc/crc32c.h>
 #include <array>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -64,8 +65,8 @@ private:
       -> std::expected<void, StorageError>;
 
   auto verify_read_block(std::fstream &data_file, ChunkMeta &chunk_meta,
-                         std::size_t block_idx)
-      -> std::expected<std::string, StorageError>;
+                         std::size_t block_idx, std::string &buffer)
+      -> std::expected<void, StorageError>;
 
   auto append_internal(ChunkMeta &meta, chunk_handle_type chunk_handle,
                        std::string_view data)
@@ -122,6 +123,326 @@ public:
     return chunk_data_path;
   }
 };
+
+inline auto ChunkStore::write_at(chunk_handle_type chunk_handle,
+                                 chunk_version_type chunk_version,
+                                 std::uint64_t offset, std::string_view data)
+    -> std::expected<void, StorageError> {
+  if (!(offset <= config_.chunk_size_bytes_) ||
+      !(data.size() <= config_.chunk_size_bytes_ - offset)) {
+    return std::unexpected<StorageError>(StorageError::OffsetOutOfBounds);
+  }
+
+  auto it = chunks_table_.find(chunk_handle);
+
+  if (it == chunks_table_.end()) {
+    return std::unexpected<StorageError>(StorageError::ChunkNotFound);
+  }
+
+  ChunkMeta &meta = it->second;
+
+  if (meta.is_currupted) {
+    return std::unexpected<StorageError>(StorageError::MetaCorrupted);
+  }
+  if (meta.chunk_version != chunk_version) {
+    return std::unexpected<StorageError>(StorageError::StaleVersion);
+  }
+
+  if (data.empty()) {
+    return {};
+  }
+
+  if (offset > meta.chunk_size) {
+    auto pad_res = pad_zeros_internal(meta, chunk_handle, offset);
+
+    if (!pad_res)
+      return std::unexpected<StorageError>(pad_res.error());
+
+    auto append_res = append_internal(meta, chunk_handle, data);
+
+    if (!append_res)
+      return std::unexpected<StorageError>(append_res.error());
+
+    return {};
+  }
+
+  if (offset == meta.chunk_size) {
+    auto append_res = append_internal(meta, chunk_handle, data);
+
+    if (!append_res)
+      return std::unexpected<StorageError>(append_res.error());
+
+    return {};
+  }
+
+  std::optional<std::string_view> overflow_tail;
+  if (offset < meta.chunk_size && offset + data.size() > meta.chunk_size) {
+    std::uint64_t overflow = (offset + data.size()) - meta.chunk_size;
+    overflow_tail = data.substr(data.size() - overflow, overflow);
+    data = data.substr(0, data.size() - overflow);
+  }
+
+  if (offset + data.size() <= meta.chunk_size) {
+    std::uint64_t B = config_.checksum_block_size_bytes_;
+    std::uint64_t first_block = offset / B;
+    std::uint64_t last_block = (offset + data.size() - 1) / B;
+
+    if (first_block == last_block) {
+      std::fstream file_reader{get_data_file_path(chunk_handle),
+                               std::ios::in | std::ios::binary};
+      if (!file_reader.is_open()) {
+        return std::unexpected<StorageError>(StorageError::IoError);
+      }
+
+      std::string buffer;
+      buffer.reserve(B);
+      auto res = verify_read_block(file_reader, meta, first_block, buffer);
+      if (!res) {
+        return std::unexpected<StorageError>(res.error());
+      }
+      file_reader.close();
+
+      std::string old_buffer = buffer;
+      absl::crc32c_t old_crc = meta.check_sums[first_block];
+
+      std::uint64_t start_idx = offset - (B * first_block);
+      buffer.replace(start_idx, data.size(), data);
+
+      meta.check_sums[first_block] = absl::ComputeCrc32c(buffer);
+
+      std::fstream file_writer{get_data_file_path(chunk_handle),
+                               std::ios::in | std::ios::out |
+                                   std::ios::binary};
+      if (!file_writer.is_open()) {
+        meta.check_sums[first_block] = old_crc;
+        return std::unexpected<StorageError>(StorageError::IoError);
+      }
+
+      auto rollback_single = [&]() {
+        file_writer.clear();
+        file_writer.seekp(static_cast<std::streamoff>(first_block * B));
+        file_writer.write(old_buffer.data(), old_buffer.size());
+        file_writer.flush();
+
+        meta.check_sums[first_block] = old_crc;
+        if (!file_writer.good()) {
+          meta.is_currupted = true;
+        }
+      };
+
+      file_writer.seekp(static_cast<std::streamoff>(first_block * B));
+      file_writer.write(buffer.data(), buffer.size());
+      file_writer.flush();
+
+      if (!file_writer.good()) {
+        rollback_single();
+        return std::unexpected<StorageError>(StorageError::IoError);
+      }
+
+      if (auto flush_res = flush_meta(chunk_handle, meta); !flush_res) {
+        rollback_single();
+        return flush_res;
+      }
+
+      file_writer.close();
+    } else {
+      std::fstream file_reader{get_data_file_path(chunk_handle),
+                               std::ios::in | std::ios::binary};
+      if (!file_reader.is_open()) {
+        return std::unexpected<StorageError>(StorageError::IoError);
+      }
+
+      std::string buffer;
+      buffer.reserve(B);
+
+      std::uint64_t data_idx = 0;
+
+      std::string old_first_buffer;
+      std::string old_last_buffer;
+
+      ChunkMeta old_meta = meta;
+      for (std::uint64_t i = first_block; i <= last_block; i++) {
+
+        if (i == first_block) {
+          auto res = verify_read_block(file_reader, meta, i, buffer);
+          if (!res) {
+            return std::unexpected<StorageError>(res.error());
+          }
+          old_first_buffer = buffer;
+
+          std::uint64_t start_idx = offset - (B * first_block);
+          std::uint64_t length = (B * (first_block + 1)) - offset;
+
+          buffer.replace(start_idx, length, data.substr(data_idx, length));
+          meta.check_sums[first_block] = absl::ComputeCrc32c(buffer);
+
+          data_idx += length;
+          continue;
+        }
+
+        if (i == last_block) {
+          auto res = verify_read_block(file_reader, meta, i, buffer);
+          if (!res) {
+            return std::unexpected<StorageError>(res.error());
+          }
+          old_last_buffer = buffer;
+
+          std::uint64_t length = (offset + data.size()) - (last_block * B);
+          buffer.replace(0, length, data.substr(data_idx, length));
+          meta.check_sums[last_block] = absl::ComputeCrc32c(buffer);
+
+          data_idx += length;
+          continue;
+        }
+
+        meta.check_sums[i] =
+            absl::ComputeCrc32c(data.substr(data_idx, B));
+        data_idx += B;
+      }
+
+      file_reader.close();
+
+      std::fstream file_writer{get_data_file_path(chunk_handle),
+                               std::ios::in | std::ios::out |
+                                   std::ios::binary};
+      if (!file_writer.is_open()) {
+        meta = old_meta;
+        return std::unexpected<StorageError>(StorageError::IoError);
+      }
+
+      auto rollback_multi = [&]() {
+        file_writer.clear();
+        file_writer.seekp(static_cast<std::streamoff>(first_block * B));
+        file_writer.write(old_first_buffer.data(), old_first_buffer.size());
+
+        file_writer.seekp(static_cast<std::streamoff>(last_block * B));
+        file_writer.write(old_last_buffer.data(), old_last_buffer.size());
+        file_writer.flush();
+
+        meta = old_meta;
+        if (!file_writer.good()) {
+          meta.is_currupted = true;
+        }
+      };
+
+      file_writer.seekp(static_cast<std::streamoff>(offset));
+      file_writer.write(data.data(), data.size());
+      file_writer.flush();
+
+      if (!file_writer.good()) {
+        rollback_multi();
+        return std::unexpected<StorageError>(StorageError::IoError);
+      }
+
+      if (auto flush_res = flush_meta(chunk_handle, meta); !flush_res) {
+        rollback_multi();
+        return flush_res;
+      }
+
+      file_writer.close();
+    }
+  }
+
+  if (overflow_tail) {
+    auto append_res = append_internal(meta, chunk_handle, *overflow_tail);
+    if (!append_res) {
+      return std::unexpected<StorageError>(append_res.error());
+    }
+  }
+
+  return {};
+}
+
+inline auto ChunkStore::append(chunk_handle_type chunk_handle,
+                               chunk_version_type chunk_version,
+                               std::string_view data)
+    -> std::expected<std::uint64_t, StorageError> {
+
+  auto it = chunks_table_.find(chunk_handle);
+
+  if (it != chunks_table_.end()) {
+    return std::unexpected<StorageError>(StorageError::ChunkNotFound);
+  }
+
+  ChunkMeta &meta = it->second;
+
+  if (meta.chunk_size + data.size() > config_.chunk_size_bytes_) {
+    return std::unexpected<StorageError>(StorageError::ChunkFull);
+  }
+  std::uint64_t assigned_offset = meta.chunk_size;
+  auto res = append_internal(meta, chunk_handle, data);
+
+  if (!res)
+    return std::unexpected<StorageError>(res.error());
+
+  return assigned_offset;
+}
+
+inline auto ChunkStore::update_version(chunk_handle_type chunk_handle,
+                                       chunk_version_type chunk_version,
+                                       bool create_if_missing)
+    -> std::expected<void, StorageError> {
+  if (create_if_missing) {
+
+    ChunkMeta meta;
+    meta.chunk_size = 0;
+    meta.chunk_version = chunk_version;
+    meta.check_sums = std::vector<check_sum_type>{};
+    meta.is_currupted = false;
+    meta.num_block = 0;
+
+    auto res = flush_meta(chunk_handle, meta);
+
+    if (!res) {
+      if (std::filesystem::exists(get_meta_file_path(chunk_handle))) {
+        std::filesystem::remove(get_meta_file_path(chunk_handle));
+      }
+      return std::unexpected<StorageError>(StorageError::IoError);
+    }
+
+    std::ofstream data_file(get_data_file_path(chunk_handle),
+                            std::ios::out |
+                                std::ios::noreplace); // create the data file
+    chunks_table_.insert({chunk_handle, meta});
+    return {};
+  }
+
+  auto it = chunks_table_.find(chunk_handle);
+
+  if (it == chunks_table_.end())
+    return std::unexpected(StorageError::ChunkNotFound);
+
+  chunk_version_type old_chunk_version = it->second.chunk_version;
+  it->second.chunk_version = chunk_version;
+
+  if (auto res = flush_meta(chunk_handle, it->second); !res) {
+    it->second.chunk_version = old_chunk_version;
+    return res;
+  }
+
+  return {};
+}
+
+inline auto ChunkStore::pad_to_max(chunk_handle_type chunk_handle,
+                                   chunk_version_type chunk_version)
+    -> std::expected<void, StorageError> {
+  auto it = chunks_table_.find(chunk_handle);
+
+  if (it == chunks_table_.end()) {
+    return std::unexpected<StorageError>(StorageError::ChunkNotFound);
+  }
+
+  if (it->second.chunk_version != chunk_version) {
+    return std::unexpected<StorageError>(StorageError::StaleVersion);
+  }
+
+  if (it->second.chunk_size == config_.chunk_size_bytes_) {
+    return std::unexpected<StorageError>(StorageError::ChunkFull);
+  }
+
+  return pad_zeros_internal(it->second, chunk_handle,
+                            config_.chunk_size_bytes_);
+}
 
 inline auto ChunkStore::pad_zeros_internal(ChunkMeta &meta,
                                            chunk_handle_type chunk_handle,
@@ -290,10 +611,10 @@ inline auto ChunkStore::flush_meta(chunk_handle_type chunk_handle,
   return {};
 }
 
-inline auto ChunkStore::verify_read_block(std::fstream &data_file,
-                                          ChunkMeta &chunk_meta,
-                                          std::size_t block_idx)
-    -> std::expected<std::string, StorageError> {
+inline auto
+ChunkStore::verify_read_block(std::fstream &data_file, ChunkMeta &chunk_meta,
+                              std::size_t block_idx, std::string &buffer)
+    -> std::expected<void, StorageError> {
 
   // chunk_meta.chunk_size - block_idx * config_.checksum_block_size_bytes_
   // refers to last block data since it may not be full
@@ -303,7 +624,6 @@ inline auto ChunkStore::verify_read_block(std::fstream &data_file,
 
   data_file.seekg(block_idx * B, std::ios::beg);
 
-  std::string buffer;
   buffer.resize(length_to_read);
 
   data_file.read(buffer.data(), length_to_read);
@@ -319,7 +639,7 @@ inline auto ChunkStore::verify_read_block(std::fstream &data_file,
     return std::unexpected<StorageError>(StorageError::ChecksumMismatch);
   }
 
-  return buffer;
+  return {};
 }
 
 inline auto ChunkStore::read_at(chunk_handle_type chunk_handle,
