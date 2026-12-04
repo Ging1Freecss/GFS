@@ -22,9 +22,14 @@ namespace gfs {
     return gfs_chunkserver::MutationStatus::IO_ERROR;
   case StorageError::InvalidArgument:
   case StorageError::OffsetOutOfBounds:
+  case StorageError::PayloadTooLarge:
     return gfs_chunkserver::MutationStatus::INVALID_ARGUMENT;
   case StorageError::ChunkFull:
     return gfs_chunkserver::MutationStatus::CHUNK_FULL_RETRY_NEXT;
+  case StorageError::BufferExpired:
+    return gfs_chunkserver::MutationStatus::BUFFER_EXPIRED;
+  case StorageError::CacheBusy:
+    return gfs_chunkserver::MutationStatus::REPLICA_FAILED;
   }
   return gfs_chunkserver::MutationStatus::IO_ERROR;
 }
@@ -38,6 +43,7 @@ namespace gfs {
 
   switch (err) {
   case StorageError::ChunkNotFound:
+  case StorageError::BufferExpired:
     return {grpc::StatusCode::NOT_FOUND, msg};
   case StorageError::StaleVersion:
   case StorageError::ChunkFull:
@@ -49,7 +55,10 @@ namespace gfs {
     return {grpc::StatusCode::DATA_LOSS, msg};
   case StorageError::InvalidArgument:
   case StorageError::OffsetOutOfBounds:
+  case StorageError::PayloadTooLarge:
     return {grpc::StatusCode::INVALID_ARGUMENT, msg};
+  case StorageError::CacheBusy:
+    return {grpc::StatusCode::RESOURCE_EXHAUSTED, msg};
   }
   return {grpc::StatusCode::INTERNAL, msg};
 }

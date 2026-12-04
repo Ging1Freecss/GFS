@@ -14,6 +14,9 @@ enum class StorageError {
   ChunkFull,
   RenameFailed,
   MetaCorrupted,
+  BufferExpired,
+  PayloadTooLarge,
+  CacheBusy,
 };
 
 [[nodiscard]] constexpr auto to_string(StorageError err) noexcept
@@ -37,6 +40,12 @@ enum class StorageError {
     return "Atomic file rename failed";
   case StorageError::MetaCorrupted:
     return "Chunk metadata file corrupted";
+  case StorageError::BufferExpired:
+    return "Mutation buffer expired or not found";
+  case StorageError::PayloadTooLarge:
+    return "Payload exceeds maximum mutation cache size";
+  case StorageError::CacheBusy:
+    return "Mutation cache busy (backpressure)";
   }
   return "Unknown storage error";
 }
