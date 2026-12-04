@@ -17,7 +17,7 @@ namespace gfs {
 class MutationDataCache
     : public std::enable_shared_from_this<MutationDataCache> {
 private:
-  class Entry : std::enable_shared_from_this<Entry> {
+  class Entry : public std::enable_shared_from_this<Entry> {
   private:
     static void cleanup(Entry *entry) {
       if (auto ptr = entry->ptr_.lock(); ptr != nullptr) {
@@ -28,7 +28,8 @@ private:
 
     explicit Entry(std::string data_id, std::shared_ptr<MutationDataCache> ptr,
                    std::string &&data)
-        : data_id_(data_id), ptr_(ptr), data_(std::move(data)) {}
+        : data_id_(std::move(data_id)), ptr_(std::move(ptr)),
+          data_(std::move(data)) {}
 
   public:
     std::string data_id_;
@@ -39,11 +40,11 @@ private:
     static auto create(std::string data_id,
                        std::shared_ptr<MutationDataCache> ptr,
                        std::string &&data) -> std::shared_ptr<Entry> {
-      auto raw = new Entry{data_id, ptr, std::move(data)};
+      auto raw = new Entry{std::move(data_id), std::move(ptr), std::move(data)};
 
       if (auto it = raw->ptr_.lock(); it != nullptr) {
         it->used_bytes_ += raw->data_.size();
-        raw->expires_at = it->cache_tll_ + std::chrono::steady_clock::now();
+        raw->expires_at = it->cache_ttl_ + std::chrono::steady_clock::now();
       }
       return std::shared_ptr<Entry>{raw, &Entry::cleanup};
     }
@@ -56,12 +57,11 @@ private:
   std::mutex mutex_;
   std::uint64_t max_bytes_;               // max ram allowed to use in buffer
   std::atomic<std::uint64_t> used_bytes_; // current used bytes
-  std::chrono::milliseconds cache_tll_;
-  GfsConfig config_;
+  std::chrono::milliseconds cache_ttl_;
 
-  explicit MutationDataCache(GfsConfig config)
-      : config_(config), max_bytes_(config.mutation_cache_max_bytes_),
-        used_bytes_(0), cache_tll_(config.mutation_cache_ttl_) {}
+  explicit MutationDataCache(const GfsConfig &config)
+      : max_bytes_(config.mutation_cache_max_bytes_), used_bytes_(0),
+        cache_ttl_(config.mutation_cache_ttl_) {}
 
   auto erase_node(ListIter list_it) -> ListIter {
     index_.erase((*list_it)->data_id_);
@@ -81,13 +81,22 @@ public:
       -> std::expected<void, StorageError>;
 
   auto get(std::string data_id)
-      -> std::expected<std::shared_ptr<Entry>, StorageError>;
+      -> std::expected<std::shared_ptr<const Entry>, StorageError>;
 
   auto erase(std::string data_id) -> bool;
+
+  [[nodiscard]] auto used_bytes() const noexcept -> std::uint64_t {
+    return used_bytes_.load();
+  }
+
+  [[nodiscard]] auto size() -> std::size_t {
+    std::lock_guard<std::mutex> lk{mutex_};
+    return index_.size();
+  }
 };
 
 inline auto MutationDataCache::get(std::string data_id)
-    -> std::expected<std::shared_ptr<Entry>, StorageError> {
+    -> std::expected<std::shared_ptr<const Entry>, StorageError> {
   std::lock_guard<std::mutex> lk{mutex_};
 
   auto it = index_.find(data_id);
@@ -105,7 +114,7 @@ inline auto MutationDataCache::get(std::string data_id)
   }
 
   lru_list_.splice(lru_list_.begin(), lru_list_, it->second);
-  (*it->second)->expires_at = curr_time + cache_tll_;
+  (*it->second)->expires_at = curr_time + cache_ttl_;
 
   return *(it->second);
 }
@@ -160,7 +169,7 @@ inline auto MutationDataCache::put(std::string data_id, std::string payload)
   std::shared_ptr<Entry> entry_ptr =
       Entry::create(data_id, shared_from_this(), std::move(payload));
   lru_list_.push_front(entry_ptr);
-  index_.insert({data_id, lru_list_.begin()});
+  index_.emplace(std::move(data_id), lru_list_.begin());
 
   return {};
 }
