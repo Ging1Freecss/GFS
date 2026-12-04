@@ -22,5 +22,18 @@ target_link_libraries(greeter_test
     absl::crc32c
 )
 
+add_executable(chunk_store_test
+    chunk_store_test.cpp
+)
+
+target_link_libraries(chunk_store_test
+    PRIVATE
+    proto_lib
+    GTest::gtest
+    GTest::gtest_main
+    absl::crc32c
+)
+
 include(GoogleTest)
 gtest_discover_tests(greeter_test)
+gtest_discover_tests(chunk_store_test)
