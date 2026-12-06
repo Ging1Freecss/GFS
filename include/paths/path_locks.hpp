@@ -44,6 +44,53 @@ inline auto ValidateParsePath(std::string_view path, bool allow_internal)
   return {};
 }
 
+// "/a/b" -> segments: ["a", "b"]
+inline auto ParsePathToSegment(std::string_view path, bool allow_internal)
+    -> std::expected<std::vector<std::string>, StorageError> {
+  // validate path
+  auto res = ValidateParsePath(path, allow_internal);
+
+  if (!res)
+    return std::unexpected<StorageError>(res.error());
+
+  std::vector<std::string> segments;
+
+  // important , for parser logic to work
+  if (path.size() == 1) {
+    return segments;
+  }
+  std::string buffer = "";
+  for (std::uint64_t i = 0; i < path.size();) {
+    if (i < path.size() - 1 && path[i] == '/' && path[i + 1] == '/') {
+      return std::unexpected(StorageError::InvalidArgument);
+    }
+
+    if (path[i] == '/') {
+      i++;
+      while (i < path.size()) {
+        if (path[i] == '/') {
+          break;
+        }
+
+        if (path[i] == '\0') {
+          return std::unexpected(StorageError::InvalidArgument);
+        }
+
+        buffer.push_back(path[i]);
+        i++;
+      }
+
+      if (buffer == "." || buffer == "..") {
+        return std::unexpected(StorageError::InvalidArgument);
+      }
+
+      segments.emplace_back(buffer);
+      buffer.clear();
+    }
+  }
+
+  return segments;
+}
 // ParsePath("/a/b/c") gives prefixes = [{"/",0},{ "/a",1}, {"/a/b",2},
 // {"/a/b/c",3}]
 inline auto ParsePath(std::string_view path, bool allow_internal)
@@ -62,7 +109,7 @@ inline auto ParsePath(std::string_view path, bool allow_internal)
   if (path.size() == 1) {
     return prefixes;
   }
-
+  std::string buffer = "/";
   for (std::uint64_t i = 0; i < path.size();) {
     if (i < path.size() - 1 && path[i] == '/' && path[i + 1] == '/') {
       return std::unexpected(StorageError::InvalidArgument);
@@ -81,26 +128,12 @@ inline auto ParsePath(std::string_view path, bool allow_internal)
         }
 
         seg.push_back(path[i]);
+        buffer.push_back(path[i]);
         i++;
       }
 
       if (seg == "." || seg == "..") {
         return std::unexpected(StorageError::InvalidArgument);
-      }
-    }
-  }
-  std::string buffer = "/";
-  for (std::uint64_t i = 0; i < path.size();) {
-    if (path[i] == '/') {
-      i++;
-
-      while (i < path.size()) {
-        if (path[i] == '/') {
-          break;
-        }
-
-        buffer.push_back(path[i]);
-        i++;
       }
 
       std::uint64_t depth = prefixes.size();
