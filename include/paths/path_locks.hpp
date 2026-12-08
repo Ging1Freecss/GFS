@@ -227,8 +227,10 @@ inline void NamespaceLockGuard::Release() noexcept {
   }
 
   mutex_refs_.clear();
+
   if (auto mgr = manager_.lock(); mgr != nullptr) {
     std::unique_lock<std::mutex> lk{mgr->lock_table_mutex_};
+
     for (const std::string &path : level_path_) {
       if (auto it = mgr->path_locks_.find(path);
           it != mgr->path_locks_.end() && it->second.use_count() == 1) {
