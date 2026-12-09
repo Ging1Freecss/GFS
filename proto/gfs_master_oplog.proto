@@ -1,0 +1,118 @@
+syntax = "proto3";
+
+package gfs_master;
+
+message MkdirOp { string path = 1; }
+message CreateFileOp {
+  string path = 1;
+  uint64 replication_factor = 2;
+}
+message DeleteFileOp {
+  string path = 1;
+  string hidden_name = 2;
+  // (uses system_clock ms matching FileMetadata::deleted_at_)
+  int64 deleted_at_epoch_ms = 3;
+}
+
+message EraseHiddenOp { string hidden_name = 1; }
+
+message SnapshotOp {
+  string src_path = 1;
+  string dst_path = 2;
+}
+
+message AllocateChunkOp {
+  string file_path = 1;
+  uint64 chunk_index = 2;
+  uint64 chunk_handle = 3;
+  /*
+    Logging next_chunk_handle ensures startup replay advances
+    next_chunk_handle_ past all pre-crash allocations
+  */
+  uint64 next_chunk_handle = 4;
+}
+
+/*
+Covers both lease-grant version bumps and adopting a higher version from a
+Chunkserver Heartbeat
+*/
+message SetChunkVersionOp {
+  uint64 chunk_handle = 1;
+  uint64 new_version = 2;
+}
+
+message OpLogEntry  {
+  oneof op {
+    MkdirOp mkdir = 1;
+    CreateFileOp create_file = 2;
+    DeleteFileOp delete_file = 3;
+    EraseHiddenOp erase_hidden = 4;
+    SnapshotOp snapshot = 5;
+    AllocateChunkOp allocate_chunk = 6;
+    SetChunkVersionOp set_chunk_version = 7;
+  }
+}
+
+// -------------- MasterCheckPoint ----------
+
+message CheckpointChunkMeta {
+  uint64 chunk_handle = 1;
+  uint64 chunk_version = 2;
+  uint64 ref_count = 3;
+}
+
+/*
+    struct FileMetadata {
+  std::uint64_t replication_factor_;
+  std::vector<std::uint64_t> chunk_handles_;
+  bool is_deleted_ = false;
+  std::chrono::system_clock::time_point deleted_at_;
+};
+
+struct TrieNode {
+  std::string segment_;
+  bool is_directory_{false};
+
+  // populated when is_directory_ = false
+  std::optional<FileMetadata> file_meta_;
+  // populated when is_directory_ = true
+  std::unordered_map<std::string, std::unique_ptr<TrieNode>> children_;
+  // populated when moved to /.hidden (covers both files and directories)
+  std::chrono::system_clock::time_point hidden_deleted_at_{};
+};
+
+struct CheckpointTrieNodeRecord {
+  std::string segment_;
+  bool is_directory_{false};
+  std::optional<FileMetadata> file_meta_;
+  std::uint32_t child_count_{0};
+};
+*/
+
+message FileMetadata {
+
+  uint64 replication_factor = 1;
+  repeated uint64 chunk_handles = 2;
+  bool is_deleted = 3;
+  int64 deleted_at_epoch_ms = 4;
+}
+message CheckpointTrieNode {
+
+  // CheckpointTrieNodeRecord
+  string segment = 1;
+  bool is_directory = 2;
+  uint32 child_count = 3;
+  FileMetadata file_meta_data = 4;
+
+  /*
+    FileMetadata::deleted_at_epoch_ms is for files, but to delete
+    directory we use hidden_deleted_at_epoch_ms
+  */
+  int64 hidden_deleted_at_epoch_ms = 5;
+}
+message MasterCheckpoint {
+  uint64 checkpoint_oplog_seq = 1;
+  uint64 next_chunk_handle = 2;
+  repeated CheckpointChunkMeta chunks = 3;
+  repeated CheckpointTrieNode nodes = 4;
+}

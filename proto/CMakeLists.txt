@@ -12,6 +12,7 @@ asio_grpc_protobuf_generate(
     helloworld.proto
     gfs_chunkserver.proto
     gfs_master.proto
+    gfs_master_oplog.proto
 )
 
 target_link_libraries(proto_lib
