@@ -224,6 +224,7 @@ inline auto ChunkStore::write_at(chunk_handle_type chunk_handle,
 
       std::fstream file_writer{get_data_file_path(chunk_handle),
                                std::ios::in | std::ios::out | std::ios::binary};
+
       if (!file_writer.is_open()) {
         meta.check_sums[first_block] = old_crc;
         return std::unexpected<StorageError>(StorageError::IoError);
