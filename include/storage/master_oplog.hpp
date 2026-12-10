@@ -3,28 +3,39 @@
 #include "common/endian_helper.hpp"
 #include "common/gfs_config.hpp"
 #include "gfs_master_oplog.pb.h"
-#include "storage/chunk_store.hpp"
 #include "storage/error.hpp"
 #include <absl/crc/crc32c.h>
-#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 #include <fcntl.h>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 namespace gfs {
+
+inline auto closer = [](int *fd) {
+  if (fd != nullptr && (*fd) >= 0) {
+    ::close(*fd);
+  }
+
+  delete fd;
+};
+
 class MasterOpLog {
 private:
+  using FdPtr = std::unique_ptr<int, decltype(closer)>;
+
   std::filesystem::path state_dir_;
   std::filesystem::path checkpoint_path_;
   std::uint64_t current_seq_{1};
-  int fd_{-1};
+  FdPtr fd_{nullptr};
   mutable std::mutex oplog_mutex_;
   bool sync_on_write_{true};
 
@@ -33,7 +44,15 @@ private:
   magic_type kMetaMagic = 0x4746534D;
   formate_ver_type kMetaFormatVersion = 1;
 
-  auto OpenSegment(std::uint64_t seq) -> std::expected<void, StorageError>;
+  // for Append / RotateToNextSeq / OpenActiveSegment)
+  static constexpr int kAppendFlags = O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC;
+  // (for ReplaySegment)
+  static constexpr int kReplayFlags = O_RDWR | O_CLOEXEC;
+  // (for LoadCheckpoint)
+  static constexpr int kReadOnlyFlags = O_RDONLY | O_CLOEXEC;
+
+  auto OpenSegment(std::uint64_t seq, int flags)
+      -> std::expected<FdPtr, StorageError>;
 
   auto WriteAll(int fd, const void *data, std::size_t size)
       -> std::expected<void, StorageError>;
@@ -152,50 +171,57 @@ inline auto MasterOpLog::PreadExact(int fd, std::size_t size, off_t offset)
   return data_to_return;
 }
 
-inline auto MasterOpLog::OpenSegment(std::uint64_t seq)
-    -> std::expected<void, StorageError> {
-  if (fd_ != -1) {
-    ::close(fd_);
-    fd_ = -1;
+inline auto MasterOpLog::OpenSegment(std::uint64_t seq, int flags)
+    -> std::expected<FdPtr, StorageError> {
+  if (fd_ != nullptr) {
+    ::close(*fd_);
+    fd_ = nullptr;
   }
 
   // open the file
-  int new_fd = ::open(GetOpLogPath(seq).c_str(),
-                      O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+  int new_fd = ::open(GetOpLogPath(seq).c_str(), flags, 0644);
 
   if (new_fd < 0) {
     return std::unexpected(StorageError::IoError);
   }
-
+  FdPtr fd_ptr{new int(new_fd)};
   // posix data structure that holds
   // size, permissions, timestamps, and identity on disk.
   struct stat st;
-  ::fstat(new_fd, &st);
+  if (::fstat(new_fd, &st) < 0) {
+    return std::unexpected(StorageError::IoError);
+  }
 
-  if (st.st_size == 0) {
-    std::string frame;
-    frame.reserve(sizeof(magic_type) + sizeof(formate_ver_type));
-    auto m = to_little_endian_32(kMetaMagic);
-    auto f = to_little_endian_32(kMetaFormatVersion);
-    frame.append(reinterpret_cast<char *>(&m), sizeof(magic_type));
-    frame.append(reinterpret_cast<char *>(&f), sizeof(formate_ver_type));
+  if (flags & O_CREAT) {
+    // create flags is there , need to meta data if needed
+    if (st.st_size == 0) {
+      std::string frame;
+      frame.reserve(sizeof(magic_type) + sizeof(formate_ver_type));
+      auto m = to_little_endian_32(kMetaMagic);
+      auto f = to_little_endian_32(kMetaFormatVersion);
+      frame.append(reinterpret_cast<char *>(&m), sizeof(magic_type));
+      frame.append(reinterpret_cast<char *>(&f), sizeof(formate_ver_type));
 
-    auto res =
-        WriteAll(new_fd, reinterpret_cast<void *>(frame.data()), frame.size());
-    if (!res)
-      return std::unexpected(StorageError::IoError);
-  } else if (st.st_size > 0 && st.st_size < 8) {
+      auto res = WriteAll(new_fd, reinterpret_cast<void *>(frame.data()),
+                          frame.size());
+      if (!res) {
+        return std::unexpected(StorageError::IoError);
+      }
+    } else if (st.st_size > 0 && st.st_size < 8) {
+      return std::unexpected(StorageError::MetaCorrupted);
+    }
+  }
+
+  if (!(flags & O_CREAT) && (st.st_size < 8)) {
     return std::unexpected(StorageError::MetaCorrupted);
   }
 
   auto hdr_res =
       PreadExact(new_fd, sizeof(magic_type) + sizeof(formate_ver_type), 0);
   if (!hdr_res) {
-    ::close(new_fd);
     return std::unexpected(hdr_res.error());
   }
   if (hdr_res->size() < sizeof(magic_type) + sizeof(formate_ver_type)) {
-    ::close(new_fd);
     return std::unexpected(StorageError::MetaCorrupted);
   }
 
@@ -206,13 +232,10 @@ inline auto MasterOpLog::OpenSegment(std::uint64_t seq)
 
   if (from_little_endian_32(magic_le) != kMetaMagic ||
       from_little_endian_32(ver_le) != kMetaFormatVersion) {
-    ::close(new_fd);
     return std::unexpected(StorageError::MetaCorrupted);
   }
 
-  fd_ = new_fd;
-  current_seq_ = seq;
-  return {};
+  return fd_ptr;
 }
 
 inline auto MasterOpLog::Append(const gfs_master::OpLogEntry &op_log)
@@ -221,7 +244,6 @@ inline auto MasterOpLog::Append(const gfs_master::OpLogEntry &op_log)
     return std::unexpected(StorageError::InvalidArgument);
   }
   std::string payload{};
-  op_log.SerializeToString(&payload);
 
   if (!op_log.SerializeToString(&payload) || payload.empty()) {
     return std::unexpected(StorageError::InvalidArgument);
@@ -243,12 +265,120 @@ inline auto MasterOpLog::Append(const gfs_master::OpLogEntry &op_log)
 
   std::unique_lock<std::mutex> lk{oplog_mutex_};
 
-  if (auto res = OpenSegment(current_seq_); !res) {
+  if (fd_ == nullptr) {
+    auto res = OpenSegment(current_seq_, kAppendFlags);
+    if (!res) {
+      return std::unexpected(res.error());
+    }
+
+    fd_ = std::move(*res);
+  }
+
+  if (auto res = WriteAll(*fd_, frame.data(), frame.size()); !res) {
     return std::unexpected(res.error());
   }
 
-  if (auto res = WriteAll(fd_, frame.data(), frame.size()); !res) {
+  return {};
+}
+
+inline auto MasterOpLog::RotateToNextSeq()
+    -> std::expected<uint64_t, StorageError> {
+  std::unique_lock<std::mutex> lk{oplog_mutex_};
+  const std::uint64_t covered_seq_ = current_seq_;
+  if (fd_ > 0 && sync_on_write_) {
+    ::fsync(*fd_);
+  }
+
+  auto res = OpenSegment(current_seq_ + 1, kAppendFlags);
+  if (!res) {
     return std::unexpected(res.error());
+  }
+
+  fd_ = std::move(res.value());
+  current_seq_ += 1;
+
+  return covered_seq_;
+}
+
+inline auto MasterOpLog::ReplaySegment(std::uint64_t seq,
+                                       const ReplayCallback &on_entry)
+    -> std::expected<void, StorageError> {
+
+  auto res = OpenSegment(seq, kReplayFlags);
+
+  if (!res) {
+    return std::unexpected(res.error());
+  }
+
+  auto fd = std::move(*res);
+  std::size_t valid_end_offset = sizeof(magic_type) + sizeof(formate_ver_type);
+  std::size_t header_size = 2 * sizeof(std::uint32_t); // len + crc
+
+  bool is_truncated{false};
+
+  while (true) {
+    auto header_res = PreadExact(*fd, header_size, valid_end_offset);
+    if (!header_res) {
+      return std::unexpected(header_res.error());
+    }
+    if (header_res.value().size() == 0) {
+      break; // EOF
+    }
+    if (header_res.value().size() != header_size) {
+      is_truncated = true;
+      break;
+    }
+
+    std::uint32_t len{};
+    std::uint32_t crc{};
+    std::memcpy(&len, header_res.value().data(), sizeof(std::uint32_t));
+    std::memcpy(&crc, header_res.value().data() + sizeof(std::uint32_t),
+                sizeof(std::uint32_t));
+
+    len = from_little_endian_32(len);
+
+    if (len == 0 || len > 16 * gfs::mb_1) {
+      is_truncated = true;
+      break;
+    }
+
+    crc = from_little_endian_32(crc);
+
+    auto payload_res = PreadExact(*fd, len, valid_end_offset + header_size);
+    if (!payload_res) {
+      return std::unexpected(payload_res.error());
+    }
+
+    absl::crc32c_t computed_crc = absl::ComputeCrc32c(payload_res.value());
+    if (static_cast<std::uint32_t>(computed_crc) != crc ||
+        len != payload_res.value().size()) {
+      is_truncated = true;
+      break;
+    }
+
+    gfs_master::OpLogEntry op_log_entry;
+    bool status = op_log_entry.ParseFromArray(payload_res.value().data(),
+                                              payload_res.value().size());
+
+    if (!status) {
+      is_truncated = true;
+      break;
+    }
+    if (auto cb_res = on_entry(op_log_entry); !cb_res) {
+      return cb_res;
+    }
+
+    valid_end_offset += (payload_res->size() + header_size);
+  }
+
+  if (is_truncated) {
+    if (::ftruncate(*fd, static_cast<off_t>(valid_end_offset)) != 0) {
+      return std::unexpected(StorageError::IoError);
+    }
+    if (sync_on_write_) {
+      ::fsync(*fd);
+    }
+    return {};
   }
 
   return {};
