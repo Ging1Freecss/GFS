@@ -3,8 +3,12 @@
 #include "common/endian_helper.hpp"
 #include "common/gfs_config.hpp"
 #include "gfs_master_oplog.pb.h"
+#include "storage/atomic_file.hpp"
 #include "storage/error.hpp"
 #include <absl/crc/crc32c.h>
+#include <algorithm>
+#include <cerrno>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -14,10 +18,13 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <vector>
 namespace gfs {
 
 inline auto closer = [](int *fd) {
@@ -65,7 +72,14 @@ private:
 
 public:
   MasterOpLog(std::filesystem::path state_dir) : state_dir_(state_dir) {
+    std::filesystem::create_directories(state_dir_);
     checkpoint_path_ = state_dir_ / "checkpoint.bin";
+  }
+
+  auto SetCurrentSeq(std::uint64_t seq) -> void {
+    std::lock_guard<std::mutex> lk{oplog_mutex_};
+    fd_.reset();
+    current_seq_ = seq;
   }
 
   auto Append(const gfs_master::OpLogEntry &op_log)
@@ -79,6 +93,16 @@ public:
       -> std::expected<void, StorageError>;
 
   auto SaveCheckpoint(const gfs_master::MasterCheckpoint &check_point)
+      -> std::expected<void, StorageError>;
+
+  auto LoadCheckpoint()
+      -> std::expected<std::optional<gfs_master::MasterCheckpoint>,
+                       StorageError>;
+
+  auto ListLogSequences() const
+      -> std::expected<std::vector<std::uint64_t>, StorageError>;
+
+  auto DeleteSegmentsUpTo(std::uint64_t max_seq)
       -> std::expected<void, StorageError>;
 
   auto GetOpLogPath(std::uint64_t seq) const -> std::filesystem::path {
@@ -104,7 +128,7 @@ inline auto MasterOpLog::WriteAll(int fd, const void *data, std::size_t size)
   }
 
   // Flush kernel page cache to physical storage
-  if (::fsync(fd) < 0) {
+  if (sync_on_write_ && ::fsync(fd) < 0) {
     return std::unexpected(StorageError::IoError);
   }
 
@@ -173,10 +197,6 @@ inline auto MasterOpLog::PreadExact(int fd, std::size_t size, off_t offset)
 
 inline auto MasterOpLog::OpenSegment(std::uint64_t seq, int flags)
     -> std::expected<FdPtr, StorageError> {
-  if (fd_ != nullptr) {
-    ::close(*fd_);
-    fd_ = nullptr;
-  }
 
   // open the file
   int new_fd = ::open(GetOpLogPath(seq).c_str(), flags, 0644);
@@ -184,7 +204,7 @@ inline auto MasterOpLog::OpenSegment(std::uint64_t seq, int flags)
   if (new_fd < 0) {
     return std::unexpected(StorageError::IoError);
   }
-  FdPtr fd_ptr{new int(new_fd)};
+  FdPtr fd_ptr{new int(new_fd), closer};
   // posix data structure that holds
   // size, permissions, timestamps, and identity on disk.
   struct stat st;
@@ -285,7 +305,7 @@ inline auto MasterOpLog::RotateToNextSeq()
     -> std::expected<uint64_t, StorageError> {
   std::unique_lock<std::mutex> lk{oplog_mutex_};
   const std::uint64_t covered_seq_ = current_seq_;
-  if (fd_ > 0 && sync_on_write_) {
+  if (fd_ != nullptr && *fd_ >= 0 && sync_on_write_) {
     ::fsync(*fd_);
   }
 
@@ -303,7 +323,7 @@ inline auto MasterOpLog::RotateToNextSeq()
 inline auto MasterOpLog::ReplaySegment(std::uint64_t seq,
                                        const ReplayCallback &on_entry)
     -> std::expected<void, StorageError> {
-
+  std::unique_lock<std::mutex> lk{oplog_mutex_};
   auto res = OpenSegment(seq, kReplayFlags);
 
   if (!res) {
@@ -379,6 +399,218 @@ inline auto MasterOpLog::ReplaySegment(std::uint64_t seq,
       ::fsync(*fd);
     }
     return {};
+  }
+
+  return {};
+}
+
+inline auto
+MasterOpLog::SaveCheckpoint(const gfs_master::MasterCheckpoint &check_point)
+    -> std::expected<void, StorageError> {
+  std::string payload{};
+
+  if (!check_point.SerializeToString(&payload)) {
+    return std::unexpected(StorageError::InvalidArgument);
+  }
+
+  gfs::AtomicFile file{checkpoint_path_};
+  auto &writer = file.stream();
+
+  std::string frame;
+  frame.reserve(sizeof(magic_type) + sizeof(formate_ver_type) +
+                sizeof(std::uint32_t) + payload.size());
+  auto m = to_little_endian_32(kMetaMagic);
+  auto f = to_little_endian_32(kMetaFormatVersion);
+  uint32_t crc =
+      to_little_endian_32(static_cast<uint32_t>(absl::ComputeCrc32c(payload)));
+  frame.append(reinterpret_cast<char *>(&m), sizeof(magic_type));
+  frame.append(reinterpret_cast<char *>(&f), sizeof(formate_ver_type));
+  frame.append(reinterpret_cast<char *>(&crc), sizeof(std::uint32_t));
+  frame.append(payload.data(), payload.size());
+
+  writer.write(frame.data(), frame.size());
+
+  if (!writer.good())
+    return std::unexpected(StorageError::IoError);
+
+  if (auto res = file.commit(); !res) {
+    return std::unexpected(res.error());
+  }
+
+  if (sync_on_write_) {
+    int dir_fd = ::open(state_dir_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir_fd < 0) {
+      return std::unexpected(StorageError::IoError);
+    }
+    if (::fsync(dir_fd) != 0) {
+      ::close(dir_fd);
+      return std::unexpected(StorageError::IoError);
+    }
+    ::close(dir_fd);
+  }
+
+  return {};
+}
+
+inline auto MasterOpLog::LoadCheckpoint()
+    -> std::expected<std::optional<gfs_master::MasterCheckpoint>,
+                     StorageError> {
+  // clean up any leftover .tmp_stage_* files from an interrupted AtomicFile.
+  std::error_code ec;
+  if (std::filesystem::exists(state_dir_, ec)) {
+    for (const auto &entry :
+         std::filesystem::directory_iterator(state_dir_, ec)) {
+      if (ec) {
+        return std::unexpected(StorageError::IoError);
+      }
+      if (entry.is_regular_file(ec) &&
+          entry.path().filename().string().starts_with(".tmp_stage_")) {
+        std::filesystem::remove(entry.path(), ec);
+      }
+    }
+  }
+
+  if (!std::filesystem::exists(checkpoint_path_, ec)) {
+    if (ec) {
+      return std::unexpected(StorageError::IoError);
+    }
+    return std::nullopt;
+  }
+
+  int raw_fd = ::open(checkpoint_path_.c_str(), kReadOnlyFlags);
+  if (raw_fd < 0) {
+    return std::unexpected(StorageError::InvalidArgument);
+  }
+  FdPtr fd{new int(raw_fd), closer};
+
+  struct stat st{};
+  if (::fstat(*fd, &st) != 0) {
+    return std::unexpected(StorageError::IoError);
+  }
+
+  constexpr std::size_t kHeaderSize =
+      sizeof(magic_type) + sizeof(formate_ver_type) + sizeof(std::uint32_t);
+  if (st.st_size < static_cast<off_t>(kHeaderSize)) {
+    return std::unexpected(StorageError::MetaCorrupted);
+  }
+
+  // read and verify header
+  auto header_res = ReadExact(*fd, kHeaderSize);
+  if (!header_res) {
+    return std::unexpected(header_res.error());
+  }
+  if (header_res->size() != kHeaderSize) {
+    return std::unexpected(StorageError::MetaCorrupted);
+  }
+
+  magic_type magic{};
+  formate_ver_type format_ver{};
+  std::uint32_t expected_crc{};
+  std::memcpy(&magic, header_res->data(), sizeof(magic_type));
+  std::memcpy(&format_ver, header_res->data() + sizeof(magic_type),
+              sizeof(formate_ver_type));
+  std::memcpy(&expected_crc,
+              header_res->data() + sizeof(magic_type) +
+                  sizeof(formate_ver_type),
+              sizeof(std::uint32_t));
+
+  magic = from_little_endian_32(magic);
+  format_ver = from_little_endian_32(format_ver);
+  expected_crc = from_little_endian_32(expected_crc);
+
+  if (magic != kMetaMagic || format_ver != kMetaFormatVersion) {
+    return std::unexpected(StorageError::MetaCorrupted);
+  }
+
+  // payload verification
+  const std::size_t payload_size =
+      static_cast<std::size_t>(st.st_size) - kHeaderSize;
+  auto payload_res = ReadExact(*fd, payload_size);
+  if (!payload_res) {
+    return std::unexpected(payload_res.error());
+  }
+  if (payload_res->size() != payload_size) {
+    return std::unexpected(StorageError::MetaCorrupted);
+  }
+
+  const auto computed_crc =
+      static_cast<std::uint32_t>(absl::ComputeCrc32c(*payload_res));
+  if (computed_crc != expected_crc) {
+    return std::unexpected(StorageError::MetaCorrupted);
+  }
+
+  gfs_master::MasterCheckpoint ckpt;
+  if (!ckpt.ParseFromArray(payload_res->data(),
+                           static_cast<int>(payload_res->size()))) {
+    return std::unexpected(StorageError::MetaCorrupted);
+  }
+
+  return ckpt;
+}
+
+inline auto MasterOpLog::ListLogSequences() const
+    -> std::expected<std::vector<std::uint64_t>, StorageError> {
+  std::vector<std::uint64_t> seqs;
+  std::error_code ec;
+
+  if (!std::filesystem::exists(state_dir_, ec)) {
+    if (ec) {
+      return std::unexpected(StorageError::IoError);
+    }
+    return seqs;
+  }
+
+  constexpr std::string_view kPrefix = "oplog_";
+  constexpr std::string_view kSuffix = ".bin";
+
+  for (const auto &entry :
+       std::filesystem::directory_iterator(state_dir_, ec)) {
+    if (ec) {
+      return std::unexpected(StorageError::IoError);
+    }
+    if (!entry.is_regular_file(ec)) {
+      continue;
+    }
+
+    const std::string name = entry.path().filename().string();
+    if (name.size() <= kPrefix.size() + kSuffix.size() ||
+        !name.starts_with(kPrefix) || !name.ends_with(kSuffix)) {
+      continue;
+    }
+
+    const std::string_view digits{name.data() + kPrefix.size(),
+                                  name.size() - kPrefix.size() -
+                                      kSuffix.size()};
+
+    std::uint64_t seq{};
+    auto [ptr, parse_ec] =
+        std::from_chars(digits.data(), digits.data() + digits.size(), seq);
+    if (parse_ec == std::errc{} && ptr == digits.data() + digits.size()) {
+      seqs.push_back(seq);
+    }
+  }
+
+  std::sort(seqs.begin(), seqs.end());
+  return seqs;
+}
+
+inline auto MasterOpLog::DeleteSegmentsUpTo(std::uint64_t max_seq)
+    -> std::expected<void, StorageError> {
+  std::unique_lock<std::mutex> lk{oplog_mutex_};
+  auto seqs_res = ListLogSequences();
+  if (!seqs_res) {
+    return std::unexpected(seqs_res.error());
+  }
+
+  std::error_code ec;
+  for (std::uint64_t seq : *seqs_res) {
+    if (seq > max_seq) {
+      break; // sorted ascending
+    }
+    std::filesystem::remove(GetOpLogPath(seq), ec);
+    if (ec) {
+      return std::unexpected(StorageError::IoError);
+    }
   }
 
   return {};

@@ -45,7 +45,20 @@ target_link_libraries(namespace_test
     GTest::gtest_main
 )
 
+add_executable(master_oplog_test
+    master_oplog_test.cpp
+)
+
+target_link_libraries(master_oplog_test
+    PRIVATE
+    proto_lib
+    GTest::gtest
+    GTest::gtest_main
+    absl::crc32c
+)
+
 include(GoogleTest)
 gtest_discover_tests(greeter_test)
 gtest_discover_tests(chunk_store_test)
 gtest_discover_tests(namespace_test)
+gtest_discover_tests(master_oplog_test)
