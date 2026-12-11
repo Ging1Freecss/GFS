@@ -41,7 +41,7 @@ message SetChunkVersionOp {
   uint64 new_version = 2;
 }
 
-message OpLogEntry  {
+message OpLogEntry {
   oneof op {
     MkdirOp mkdir = 1;
     CreateFileOp create_file = 2;
@@ -60,34 +60,6 @@ message CheckpointChunkMeta {
   uint64 chunk_version = 2;
   uint64 ref_count = 3;
 }
-
-/*
-    struct FileMetadata {
-  std::uint64_t replication_factor_;
-  std::vector<std::uint64_t> chunk_handles_;
-  bool is_deleted_ = false;
-  std::chrono::system_clock::time_point deleted_at_;
-};
-
-struct TrieNode {
-  std::string segment_;
-  bool is_directory_{false};
-
-  // populated when is_directory_ = false
-  std::optional<FileMetadata> file_meta_;
-  // populated when is_directory_ = true
-  std::unordered_map<std::string, std::unique_ptr<TrieNode>> children_;
-  // populated when moved to /.hidden (covers both files and directories)
-  std::chrono::system_clock::time_point hidden_deleted_at_{};
-};
-
-struct CheckpointTrieNodeRecord {
-  std::string segment_;
-  bool is_directory_{false};
-  std::optional<FileMetadata> file_meta_;
-  std::uint32_t child_count_{0};
-};
-*/
 
 message FileMetadata {
 
