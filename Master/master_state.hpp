@@ -5,6 +5,7 @@
 #include "gfs_master_oplog.pb.h"
 #include "paths/path_locks.hpp"
 #include "storage/chunk_store.hpp"
+#include "storage/error.hpp"
 #include "storage/master_oplog.hpp"
 #include "storage/namespace_trie.hpp"
 #include <algorithm>
@@ -18,6 +19,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -117,11 +119,24 @@ public:
     bool needs_version_sync{false};
     bool chunk_newly_allocated{false};
   };
-  //  bool in return value decide that is chunk version sync is required
+
+  /*Resolves or allocates the chunk at req.chunk_index() and grants a Primary
+  write lease:
+  1. Lock path ([2]: write if create_if_missing, else read) & copy FileMeta
+  ([3]).
+  2. If chunk_index == size() && create_if_missing: pick replicas, log
+     AllocateChunkOp ([4]->[5]), insert ChunkMetadata, then append handle
+     ([3]).
+  3. Under [4], reuse active live lease or pick Primary, bump chunk_version_
+     (SetChunkVersionOp [5]), set lease_expiry_, and flag
+     needs_version_sync.*/
   auto PrepareWriteLease(const gfs_master::GetWriteLeaseRequest &req,
                          std::chrono::steady_clock::time_point now =
                              std::chrono::steady_clock::now())
       -> std::expected<PrepareWriteLeaseResult, gfs_master::GetWriteLeaseReply>;
+
+  auto Snapshot(std::string_view src_path, std::string_view dst_path)
+      -> std::expected<void, gfs_master::MasterStatus>;
 };
 
 inline void MasterState::AddReplicaLocked(std::uint64_t chunk_handle,
@@ -349,8 +364,11 @@ inline auto MasterState::CreateFile(const std::filesystem::path &path,
   auto guard = std::move(lock_res.value());
 
   auto seg_res = ParsePathToSegment(path.string(), false);
-  if (!seg_res || seg_res->empty()) {
+  if (!seg_res) {
     return std::unexpected(ToMasterStatus(seg_res.error()));
+  }
+  if (seg_res->empty()) {
+    return std::unexpected(gfs_master::MasterStatus::MASTER_INVALID_PATH);
   }
 
   const auto &segments = std::move(seg_res.value());
@@ -431,9 +449,15 @@ inline auto
 MasterState::GetFileChunks(const gfs_master::GetFileChunksRequest &req) const
     -> gfs_master::GetFileChunksReply {
   auto lock_res = path_lock_manager_->AcquireLock(req.path(), false, read_lock);
-
-  auto parse_res = ParsePathToSegment(req.path(), false);
   gfs_master::GetFileChunksReply reply;
+
+  if (!lock_res) {
+    reply.set_status(ToMasterStatus(lock_res.error()));
+    reply.set_error_message("issue in parsing the path");
+    return reply;
+  }
+  auto parse_res = ParsePathToSegment(req.path(), false);
+
   if (!parse_res) {
     reply.set_status(ToMasterStatus(parse_res.error()));
     reply.set_error_message("issue in parsing the path");
@@ -567,6 +591,7 @@ MasterState::PrepareWriteLease(const gfs_master::GetWriteLeaseRequest &req,
     chunk_handle = next_chunk_handle_++;
 
     gfs_master::AllocateChunkOp op;
+    op.set_chunk_index(req.chunk_index());
     op.set_file_path(req.path());
     op.set_next_chunk_handle(next_chunk_handle_);
     op.set_chunk_handle(chunk_handle);
@@ -669,5 +694,101 @@ MasterState::PrepareWriteLease(const gfs_master::GetWriteLeaseRequest &req,
   reply.reply.set_lease_ttl_ms(ttl_ms);
 
   return reply;
+}
+
+inline auto MasterState::Snapshot(std::string_view src_path,
+                                  std::string_view dst_path)
+    -> std::expected<void, gfs_master::MasterStatus> {
+
+  auto lock_res =
+      path_lock_manager_->AcquireLock(src_path, dst_path, false, snapshot_lock);
+
+  if (!lock_res) {
+    return std::unexpected(ToMasterStatus(lock_res.error()));
+  }
+  auto src_segment_res = ParsePathToSegment(src_path, false);
+  auto dst_segment_res = ParsePathToSegment(dst_path, false);
+
+  if (!src_segment_res || !dst_segment_res) {
+    return std::unexpected(ToMasterStatus(StorageError::InvalidArgument));
+  }
+
+  std::vector<std::string> src_segments = std::move(src_segment_res.value());
+  std::vector<std::string> dst_segments = std::move(dst_segment_res.value());
+
+  if (src_segments.empty() || dst_segments.empty()) {
+    return std::unexpected(ToMasterStatus(StorageError::InvalidArgument));
+  }
+
+  if (auto res = namespace_trie_.ValidateCreateTarget(dst_segments); !res) {
+    return std::unexpected(res.error());
+  }
+
+  auto clone_res = namespace_trie_.CloneSubtree(src_segments);
+
+  if (!clone_res) {
+    return std::unexpected(clone_res.error());
+  }
+
+  auto &[cloned_root, collected_chunks] = *clone_res;
+
+  std::unique_lock<std::mutex> lk{metadata_mutex_};
+
+  gfs_master::SnapshotOp op;
+  op.set_dst_path(std::string(dst_path));
+  op.set_src_path(std::string(src_path));
+
+  gfs_master::OpLogEntry entry;
+  *(entry.mutable_snapshot()) = std::move(op);
+
+  auto append_res = oplog_.Append(entry);
+
+  if (!append_res) {
+    return std::unexpected(ToMasterStatus(append_res.error()));
+  }
+
+  for (std::uint64_t h : collected_chunks) {
+    if (auto it = chunk_map_.find(h); it != chunk_map_.end()) {
+      it->second.ref_count_++;
+    }
+  }
+  lk.unlock();
+  /*
+  REFER TO THIS DIAGRAM
+    Snapshot("/data/logs", "/backups/logs_v1") (dst_segments = ["backups",
+    "logs_v1"])
+
+1. After CloneSubtree(["data", "logs"]):
+   Trie (before attach)                  Detached cloned_root (in local var)
+   ────────────────────                  ───────────────────────────────────
+   "/"                                   TrieNode { segment_: "logs" }
+    ├── "data"                             ├── "app.log"  (chunks: [10, 11])
+    │    └── "logs" (original)             └── "err.log"  (chunks: [12])
+    └── "backups"  ◄── dst_parent_segments = ["backups"]
+
+2. Rename root of clone to dst_segments.back():
+   cloned_root->segment_ = "logs_v1";
+
+3. InsertNode(["backups"], std::move(cloned_root)):
+   "/"
+    ├── "data"
+    │    └── "logs" (original)
+    └── "backups"
+         └── "logs_v1"  ◄── attached under "backups"!
+              ├── "app.log"  (chunks: [10, 11], ref_count_ now >= 2)
+              └── "err.log"  (chunks: [12],     ref_count_ now >= 2)
+  */
+
+  std::vector<std::string> dst_dir_tree{dst_segments.begin(),
+                                        dst_segments.end() - 1};
+
+  cloned_root->segment_ = dst_segments.back();
+  if (auto res =
+          namespace_trie_.InsertNode(dst_dir_tree, std::move(cloned_root));
+      !res) {
+    return std::unexpected(res.error());
+  }
+
+  return {};
 }
 } // namespace gfs
