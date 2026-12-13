@@ -47,36 +47,36 @@ private:
   std::unique_ptr<TrieNode> root_;
   mutable std::shared_mutex tree_mtx_;
 
-  /// Walks segments[0..limit-1] (requiring 0..limit-2 to be dirs); returns
-  /// final node.
+  // Walks segments[0..limit-1] (requiring 0..limit-2 to be dirs); returns
+  // final node.
   auto WalkToNode(const std::vector<std::string> &segments,
                   std::uint64_t limit) const
       -> std::expected<TrieNode *, gfs_master::MasterStatus>;
 
-  /// Deep-copies src subtree and collects every file's chunk_handles into
-  /// collected_chunks.
+  // Deep-copies src subtree and collects every file's chunk_handles into
+  // collected_chunks.
   auto CloneRecursive(const TrieNode *src,
                       std::vector<std::uint64_t> &collected_chunks) const
       -> std::unique_ptr<TrieNode>;
 
-  /// Recursively gathers all chunk_handles under node (used when permanently
-  /// deleting).
+  // Recursively gathers all chunk_handles under node (used when permanently
+  // deleting).
   void CollectChunkHandlesRecursive(const TrieNode *node,
                                     std::vector<std::uint64_t> &out) const;
 
-  /// Recursively serializes node and its children in pre-order DFS for
-  /// checkpointing.
+  // Recursively serializes node and its children in pre-order DFS for
+  // checkpointing.
   void ExportDfsRecursive(const TrieNode *node,
                           std::vector<CheckpointTrieNodeRecord> &out) const;
 
-  /// Recursively reconstructs a TrieNode subtree from pre-order DFS checkpoint
-  /// records.
+  // Recursively reconstructs a TrieNode subtree from pre-order DFS checkpoint
+  // records.
   auto RebuildDfsRecursive(const std::vector<CheckpointTrieNodeRecord> &records,
                            std::size_t &idx)
       -> std::expected<std::unique_ptr<TrieNode>, gfs_master::MasterStatus>;
 
 public:
-  /// Initializes root "/" and reserved "/.hidden" directories.
+  // Initializes root "/" and reserved "/.hidden" directories.
   NamespaceTrie() {
     root_ = std::make_unique<TrieNode>();
     root_->is_directory_ = true;
@@ -106,6 +106,8 @@ public:
   auto ValidateCreateTarget(const std::vector<std::string> &segments) const
       -> std::expected<void, gfs_master::MasterStatus>;
 
+  auto ValidateMkdirTarget(const std::vector<std::string> &segments) const
+      -> std::expected<void, gfs_master::MasterStatus>;
   /// Returns a thread-safe by-value copy of FileMetadata for a file path.
   auto GetFileMetaCopy(const std::vector<std::string> &segments) const
       -> std::expected<FileMetadata, gfs_master::MasterStatus>;
@@ -151,6 +153,11 @@ public:
   /// Replaces the Trie by rebuilding it from pre-order DFS checkpoint records.
   auto RebuildFromDfs(const std::vector<CheckpointTrieNodeRecord> &records)
       -> std::expected<void, gfs_master::MasterStatus>;
+
+  //
+  using OpLogFunc =
+      std::function<void(const std::vector<CheckpointTrieNodeRecord> &)>;
+  void ExportDfsAndRun(const OpLogFunc &fn) const;
 };
 
 // segments element with index 0 to limit-2 has to
@@ -318,6 +325,30 @@ inline auto NamespaceTrie::ValidateCreateTarget(
 
   if (parent->children_.contains(segments.back()))
     return std::unexpected(gfs_master::MasterStatus::MASTER_ALREADY_EXISTS);
+
+  return {};
+}
+
+inline auto NamespaceTrie::ValidateMkdirTarget(
+    const std::vector<std::string> &segments) const
+    -> std::expected<void, gfs_master::MasterStatus> {
+  if (segments.empty()) {
+    return std::unexpected(gfs_master::MasterStatus::MASTER_ALREADY_EXISTS);
+  }
+
+  std::shared_lock<std::shared_mutex> lk{tree_mtx_};
+
+  auto res = WalkToNode(segments, segments.size());
+
+  if (res.error() == gfs_master::MasterStatus::MASTER_NOT_FOUND) {
+    return {};
+  }
+  if (!res)
+    return std::unexpected(res.error());
+
+  auto node = res.value();
+  if (!node->is_directory_)
+    return std::unexpected(gfs_master::MasterStatus::MASTER_INVALID_PATH);
 
   return {};
 }
@@ -606,5 +637,10 @@ inline auto NamespaceTrie::RebuildFromDfs(
 
   root_ = std::move(rebuilt_root.value());
   return {};
+}
+
+inline void NamespaceTrie::ExportDfsAndRun(const OpLogFunc &fn) const {
+  std::shared_lock<std::shared_mutex> tree_lk{tree_mtx_};
+  fn(ExportDfs());
 }
 } // namespace gfs

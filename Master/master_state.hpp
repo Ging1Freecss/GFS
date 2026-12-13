@@ -2,21 +2,38 @@
 
 #include "common/gfs_config.hpp"
 #include "gfs_master.pb.h"
+#include "gfs_master_oplog.pb.h"
 #include "paths/path_locks.hpp"
+#include "storage/chunk_store.hpp"
+#include "storage/master_oplog.hpp"
 #include "storage/namespace_trie.hpp"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <deque>
 #include <expected>
+#include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 namespace gfs {
+
+[[nodiscard]] constexpr auto ToMasterStatus(StorageError err) noexcept
+    -> gfs_master::MasterStatus {
+  switch (err) {
+  case StorageError::InvalidArgument:
+    return gfs_master::MasterStatus::MASTER_INVALID_PATH;
+  default:
+    return gfs_master::MasterStatus::MASTER_INTERNAL_ERROR;
+  }
+}
 
 struct ChunkMetadata {
   std::uint64_t chunk_handle_{0};
@@ -48,6 +65,10 @@ private:
   GfsConfig config_;
   std::shared_ptr<PathLockManager> path_lock_manager_;
   NamespaceTrie namespace_trie_;
+  MasterOpLog oplog_;
+
+  //  DeleteFile can guarantee unique hidden_name
+  std::atomic<std::uint64_t> hidden_seq_{0};
 
   mutable std::mutex metadata_mutex_;
   std::unordered_map<std::uint64_t, ChunkMetadata> chunk_map_;
@@ -58,9 +79,11 @@ private:
   static constexpr auto kCreationWindow = std::chrono::seconds{60};
 
 public:
-  explicit MasterState(GfsConfig config = GfsConfig{})
+  explicit MasterState(std::filesystem::path state_dir,
+                       GfsConfig config = GfsConfig{})
       : config_(std::move(config)),
-        path_lock_manager_(PathLockManager::create()) {}
+        path_lock_manager_(PathLockManager::create()),
+        oplog_(std::move(state_dir)) {}
 
   void AddReplicaLocked(std::uint64_t chunk_handle, std::string server_id);
   void RemoveReplicaLocked(std::uint64_t chunk_handle, std::string server_id);
@@ -77,6 +100,28 @@ public:
   auto ProcessHeartbeat(const gfs_master::HeartbeatRequest &req,
                         std::chrono::steady_clock::time_point now)
       -> gfs_master::HeartbeatReply;
+
+  // method to do op on filesystem
+  auto CreateFile(const std::filesystem::path &path,
+                  std::size_t replication_factor)
+      -> std::expected<void, gfs_master::MasterStatus>;
+
+  auto Mkdir(const std::filesystem::path &path)
+      -> std::expected<void, gfs_master::MasterStatus>;
+
+  auto GetFileChunks(const gfs_master::GetFileChunksRequest &req) const
+      -> gfs_master::GetFileChunksReply;
+
+  struct PrepareWriteLeaseResult {
+    gfs_master::GetWriteLeaseReply reply;
+    bool needs_version_sync{false};
+    bool chunk_newly_allocated{false};
+  };
+  //  bool in return value decide that is chunk version sync is required
+  auto PrepareWriteLease(const gfs_master::GetWriteLeaseRequest &req,
+                         std::chrono::steady_clock::time_point now =
+                             std::chrono::steady_clock::now())
+      -> std::expected<PrepareWriteLeaseResult, gfs_master::GetWriteLeaseReply>;
 };
 
 inline void MasterState::AddReplicaLocked(std::uint64_t chunk_handle,
@@ -291,4 +336,338 @@ MasterState::ProcessHeartbeat(const gfs_master::HeartbeatRequest &req,
   return reply;
 }
 
+inline auto MasterState::CreateFile(const std::filesystem::path &path,
+                                    std::size_t replication_factor)
+    -> std::expected<void, gfs_master::MasterStatus> {
+
+  auto lock_res =
+      path_lock_manager_->AcquireLock(path.string(), false, write_lock);
+
+  if (!lock_res)
+    return std::unexpected(ToMasterStatus(lock_res.error()));
+
+  auto guard = std::move(lock_res.value());
+
+  auto seg_res = ParsePathToSegment(path.string(), false);
+  if (!seg_res || seg_res->empty()) {
+    return std::unexpected(ToMasterStatus(seg_res.error()));
+  }
+
+  const auto &segments = std::move(seg_res.value());
+
+  if (replication_factor <= 0) {
+    return std::unexpected(gfs_master::MasterStatus::MASTER_INVALID_PATH);
+  }
+
+  if (auto res = namespace_trie_.ValidateCreateTarget(segments); !res) {
+    return std::unexpected(res.error());
+  }
+
+  gfs_master::CreateFileOp op;
+  op.set_path(std::string(path));
+  op.set_replication_factor(replication_factor);
+  gfs_master::OpLogEntry entry;
+  *(entry.mutable_create_file()) = std::move(op);
+
+  if (auto log_res = oplog_.Append(entry); !log_res) {
+    return std::unexpected(ToMasterStatus(log_res.error()));
+  }
+
+  std::vector<std::string> parent_segment(segments.begin(), segments.end() - 1);
+
+  std::unique_ptr<TrieNode> node{new TrieNode{
+      .segment_ = segments.back(),
+      .is_directory_ = false,
+      .file_meta_ = FileMetadata{.replication_factor_ = replication_factor}}};
+
+  if (auto insert_res =
+          namespace_trie_.InsertNode(parent_segment, std::move(node));
+      !insert_res) {
+    return std::unexpected(insert_res.error());
+  }
+
+  return {};
+}
+
+inline auto MasterState::Mkdir(const std::filesystem::path &path)
+    -> std::expected<void, gfs_master::MasterStatus> {
+  auto lock_res =
+      path_lock_manager_->AcquireLock(path.string(), false, write_lock);
+
+  if (!lock_res)
+    return std::unexpected(ToMasterStatus(lock_res.error()));
+
+  auto guard = std::move(lock_res.value());
+
+  auto seg_res = ParsePathToSegment(path.string(), false);
+  if (!seg_res || seg_res->empty()) {
+    return std::unexpected(ToMasterStatus(seg_res.error()));
+  }
+
+  const auto &segments = std::move(seg_res.value());
+
+  if (auto valid_res = namespace_trie_.ValidateMkdirTarget(segments);
+      !valid_res) {
+    return std::unexpected(valid_res.error());
+  }
+
+  gfs_master::MkdirOp op;
+  op.set_path(std::string(path));
+  gfs_master::OpLogEntry entry;
+  *(entry.mutable_mkdir()) = std::move(op);
+
+  if (auto log_res = oplog_.Append(entry); !log_res) {
+    return std::unexpected(ToMasterStatus(log_res.error()));
+  }
+  if (auto create_res = namespace_trie_.CreateDirectories(segments);
+      !create_res) {
+    return std::unexpected(create_res.error());
+  }
+
+  return {};
+}
+
+inline auto
+MasterState::GetFileChunks(const gfs_master::GetFileChunksRequest &req) const
+    -> gfs_master::GetFileChunksReply {
+  auto lock_res = path_lock_manager_->AcquireLock(req.path(), false, read_lock);
+
+  auto parse_res = ParsePathToSegment(req.path(), false);
+  gfs_master::GetFileChunksReply reply;
+  if (!parse_res) {
+    reply.set_status(ToMasterStatus(parse_res.error()));
+    reply.set_error_message("issue in parsing the path");
+    return reply;
+  }
+
+  std::vector<std::string> segments = std::move(parse_res.value());
+
+  auto meta_res = namespace_trie_.GetFileMetaCopy(segments);
+  if (!meta_res) {
+    reply.set_status(meta_res.error());
+    reply.set_error_message("issue in GetFileMetaCopy function");
+    return reply;
+  }
+
+  FileMetadata &meta = meta_res.value();
+
+  std::uint64_t start_idx = req.start_chunk_index();
+
+  if (start_idx >= meta.chunk_handles_.size() || req.count() == 0) {
+    reply.set_status(gfs_master::MasterStatus::MASTER_NOT_FOUND);
+    reply.set_error_message("out of bounds, req.start_chunk_index()");
+    return reply;
+  }
+  std::uint64_t end_idx =
+      start_idx + std::min<std::uint64_t>(
+                      req.count(), meta.chunk_handles_.size() - start_idx);
+
+  std::unique_lock<std::mutex> lk{metadata_mutex_};
+
+  for (std::uint64_t i = start_idx; i < end_idx; i++) {
+    const std::uint64_t handle = meta.chunk_handles_[i];
+
+    auto chunk_it = chunk_map_.find(handle);
+    if (chunk_it == chunk_map_.end())
+      continue;
+
+    gfs_master::ChunkLocation *loc = reply.add_chunks();
+
+    loc->set_chunk_handle(chunk_it->second.chunk_handle_);
+    loc->set_chunk_index(i);
+    loc->set_chunk_version(chunk_it->second.chunk_version_);
+
+    for (const std::string &server_id : chunk_it->second.replicas_) {
+      if (auto server_it = server_map_.find(server_id);
+          server_it != server_map_.end() && server_it->second.is_alive_) {
+
+        loc->add_replica_endpoints(server_it->second.endpoint_);
+      }
+    }
+  }
+  reply.set_status(::gfs_master::MasterStatus::MASTER_OK);
+  return reply;
+}
+
+inline auto
+MasterState::PrepareWriteLease(const gfs_master::GetWriteLeaseRequest &req,
+                               std::chrono::steady_clock::time_point now)
+    -> std::expected<PrepareWriteLeaseResult, gfs_master::GetWriteLeaseReply> {
+
+  using LockType = std::expected<NamespaceLockGuard, StorageError>;
+  std::optional<LockType> lock{std::nullopt};
+
+  gfs_master::GetWriteLeaseReply error_reply;
+  PrepareWriteLeaseResult reply;
+
+  if (req.create_if_missing()) {
+    lock = path_lock_manager_->AcquireLock(req.path(), false, write_lock);
+  } else {
+    lock = path_lock_manager_->AcquireLock(req.path(), false, read_lock);
+  }
+
+  if (!(*lock)) {
+    error_reply.set_status(gfs_master::MasterStatus::MASTER_INVALID_PATH);
+    error_reply.set_error_message("error in aquiring locks on path ");
+    return std::unexpected(error_reply);
+  }
+
+  auto segment_res = ParsePathToSegment(req.path(), false);
+
+  if (!segment_res) {
+    error_reply.set_status(ToMasterStatus(segment_res.error()));
+    error_reply.set_error_message("error in parsing to segments");
+    return std::unexpected(error_reply);
+  }
+
+  std::vector<std::string> segments = std::move(segment_res.value());
+
+  // read file meta thne check chunk meta
+  auto meta_res = namespace_trie_.GetFileMetaCopy(segments);
+
+  if (!meta_res) {
+    error_reply.set_status(meta_res.error());
+    error_reply.set_error_message("error in getting file meta data");
+    return std::unexpected(error_reply);
+  }
+
+  FileMetadata &file_meta = meta_res.value();
+
+  if (req.chunk_index() > file_meta.chunk_handles_.size()) {
+    error_reply.set_status(gfs_master::MasterStatus::MASTER_INVALID_PATH);
+    error_reply.set_error_message("chunk index > total number of chunks");
+    return std::unexpected(error_reply);
+  }
+
+  if (req.chunk_index() == file_meta.chunk_handles_.size() &&
+      !req.create_if_missing()) {
+    error_reply.set_status(gfs_master::MasterStatus::MASTER_NOT_FOUND);
+    error_reply.set_error_message(
+        "chunk index == total number of chunks , but not to create new chunk");
+    return std::unexpected(error_reply);
+  }
+
+  std::uint64_t chunk_handle{};
+
+  if (req.chunk_index() < file_meta.chunk_handles_.size()) {
+    chunk_handle = file_meta.chunk_handles_[req.chunk_index()];
+  } else {
+    std::unique_lock<std::mutex> lk{metadata_mutex_};
+
+    auto replicas_res =
+        SelectReplicasForNewChunkLocked(file_meta.replication_factor_, now);
+
+    if (!replicas_res) {
+      error_reply.set_status(replicas_res.error());
+      error_reply.set_error_message(
+          "issue in getting chunk server for the new chunk");
+      return std::unexpected(error_reply);
+    }
+
+    chunk_handle = next_chunk_handle_++;
+
+    gfs_master::AllocateChunkOp op;
+    op.set_file_path(req.path());
+    op.set_next_chunk_handle(next_chunk_handle_);
+    op.set_chunk_handle(chunk_handle);
+    gfs_master::OpLogEntry entry;
+    *(entry.mutable_allocate_chunk()) = std::move(op);
+
+    auto append_res = oplog_.Append(entry);
+
+    if (!append_res) {
+      next_chunk_handle_--;
+      error_reply.set_status(ToMasterStatus(append_res.error()));
+      error_reply.set_error_message("issue in appending to WAL");
+      return std::unexpected(error_reply);
+    }
+
+    chunk_map_[chunk_handle] = ChunkMetadata{
+        .chunk_handle_ = chunk_handle, .chunk_version_ = 1, .ref_count_ = 1};
+
+    for (const std::string &sid : *replicas_res) {
+      /**
+        SelectReplicasForNewChunkLocked only picks from servers already in
+        server_map_ (is_alive_ == true),
+      */
+      AddReplicaLocked(chunk_handle, sid);
+    }
+    lk.unlock();
+
+    auto append_trie_res =
+        namespace_trie_.AppendChunkHandle(segments, chunk_handle);
+    if (!append_trie_res) {
+      error_reply.set_status(append_trie_res.error());
+      error_reply.set_error_message("issue in appending to trie");
+      return std::unexpected(error_reply);
+    }
+    reply.chunk_newly_allocated = true;
+  }
+
+  std::unique_lock<std::mutex> lk{metadata_mutex_};
+
+  ChunkMetadata &chunk_meta = chunk_map_.at(chunk_handle);
+  std::vector<std::string> alive_replicas;
+
+  for (const auto &sid : chunk_meta.replicas_) {
+    if (auto it = server_map_.find(sid);
+        it != server_map_.end() && it->second.is_alive_) {
+      alive_replicas.push_back(sid);
+    }
+  }
+
+  if (alive_replicas.empty()) {
+    error_reply.set_status(gfs_master::MasterStatus::MASTER_NO_CHUNKSERVERS);
+    error_reply.set_error_message("no live replicas");
+    return std::unexpected(error_reply);
+  }
+
+  std::string primary_id{};
+  std::uint64_t chunk_version = chunk_meta.chunk_version_;
+
+  if (!chunk_meta.lease_holder_.empty() && now < chunk_meta.lease_expiry_ &&
+      server_map_[chunk_meta.lease_holder_].is_alive_) {
+    primary_id = chunk_meta.lease_holder_;
+    reply.needs_version_sync = false;
+  } else {
+    primary_id = alive_replicas.front();
+    chunk_version++;
+
+    gfs_master::SetChunkVersionOp op;
+    op.set_chunk_handle(chunk_handle);
+    op.set_new_version(chunk_version);
+    gfs_master::OpLogEntry entry;
+    *(entry.mutable_set_chunk_version()) = std::move(op);
+
+    if (auto append_res = oplog_.Append(entry); !append_res) {
+      error_reply.set_status(ToMasterStatus(append_res.error()));
+      error_reply.set_error_message("issue in appending to WAL");
+      return std::unexpected(error_reply);
+    }
+
+    chunk_meta.chunk_version_ = chunk_version;
+    chunk_meta.lease_holder_ = primary_id;
+    chunk_meta.lease_expiry_ = now + config_.lease_timeout_;
+
+    reply.needs_version_sync = true;
+  }
+
+  reply.reply.set_status(gfs_master::MasterStatus::MASTER_OK);
+  reply.reply.set_chunk_handle(chunk_handle);
+  reply.reply.set_chunk_version(chunk_meta.chunk_version_);
+  reply.reply.set_primary_endpoint(server_map_.at(primary_id).endpoint_);
+
+  for (const std::string &sid : alive_replicas) {
+    if (sid != primary_id) {
+      reply.reply.add_secondary_endpoint(server_map_.at(sid).endpoint_);
+    }
+  }
+
+  const auto ttl_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          chunk_meta.lease_expiry_ - now)
+                          .count();
+  reply.reply.set_lease_ttl_ms(ttl_ms);
+
+  return reply;
+}
 } // namespace gfs
