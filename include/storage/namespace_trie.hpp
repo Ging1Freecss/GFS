@@ -155,9 +155,13 @@ public:
       -> std::expected<void, gfs_master::MasterStatus>;
 
   //
-  using OpLogFunc =
-      std::function<void(const std::vector<CheckpointTrieNodeRecord> &)>;
-  void ExportDfsAndRun(const OpLogFunc &fn) const;
+  using OpLogFunc = std::function<std::expected<void, gfs_master::MasterStatus>(
+      const std::vector<CheckpointTrieNodeRecord> &)>;
+  auto ExportDfsAndRun(const OpLogFunc &fn) const
+      -> std::expected<void, gfs_master::MasterStatus>;
+
+  auto Exist(const std::vector<std::string> &segments)
+      -> std::expected<void, gfs_master::MasterStatus>;
 };
 
 // segments element with index 0 to limit-2 has to
@@ -639,8 +643,20 @@ inline auto NamespaceTrie::RebuildFromDfs(
   return {};
 }
 
-inline void NamespaceTrie::ExportDfsAndRun(const OpLogFunc &fn) const {
+inline auto NamespaceTrie::ExportDfsAndRun(const OpLogFunc &fn) const
+    -> std::expected<void, gfs_master::MasterStatus> {
   std::shared_lock<std::shared_mutex> tree_lk{tree_mtx_};
   fn(ExportDfs());
+}
+
+inline auto NamespaceTrie::Exist(const std::vector<std::string> &segments)
+    -> std::expected<void, gfs_master::MasterStatus> {
+  std::shared_lock<std::shared_mutex> lk{tree_mtx_};
+
+  if (auto res = WalkToNode(segments, segments.size()); !res) {
+    return std::unexpected(res.error());
+  }
+
+  return {};
 }
 } // namespace gfs

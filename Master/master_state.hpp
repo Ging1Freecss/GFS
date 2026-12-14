@@ -49,6 +49,13 @@ struct ChunkMetadata {
   std::chrono::steady_clock::time_point lease_expiry_{};
 };
 
+// used for check points
+struct SavedChunksMetadata {
+  std::uint64_t chunk_handle_{0};
+  std::uint64_t chunk_version_{1}; // persistent
+  std::uint64_t ref_count_{1};     // persistent
+};
+
 struct ChunkserverInfo {
   std::string server_id_;
   std::string endpoint_;
@@ -135,8 +142,27 @@ public:
                              std::chrono::steady_clock::now())
       -> std::expected<PrepareWriteLeaseResult, gfs_master::GetWriteLeaseReply>;
 
+  //  Creates an O(metadata) copy-on-write snapshot from src_path to dst_path:
+  //  1. Lock both paths ([2], sorted, non-nesting) & parse non-empty segments.
+  //  2. Validate dst doesn't exist yet & clone src subtree ([3]), then release
+  //  [3].
+  //  3. Under [4], log SnapshotOp ([5]) & increment ref_count_ on cloned
+  //  chunks,
+  //     then release [4].
+  //  4. Rename cloned root to dst leaf and attach under dst parent ([3]).
   auto Snapshot(std::string_view src_path, std::string_view dst_path)
       -> std::expected<void, gfs_master::MasterStatus>;
+
+  auto DeleteFile(std::string_view path,
+                  std::chrono::system_clock::time_point now =
+                      std::chrono::system_clock::now())
+      -> std::expected<void, gfs_master::MasterStatus>;
+
+  auto GarbageCollectHiddenFiles(std::chrono::system_clock::time_point now =
+                                     std::chrono::system_clock::now())
+      -> std::expected<std::size_t, gfs_master::MasterStatus>;
+
+  auto CreateCheckpoint() -> std::expected<void, gfs_master::MasterStatus>;
 };
 
 inline void MasterState::AddReplicaLocked(std::uint64_t chunk_handle,
@@ -787,6 +813,196 @@ inline auto MasterState::Snapshot(std::string_view src_path,
           namespace_trie_.InsertNode(dst_dir_tree, std::move(cloned_root));
       !res) {
     return std::unexpected(res.error());
+  }
+
+  return {};
+}
+
+inline auto MasterState::DeleteFile(std::string_view path,
+                                    std::chrono::system_clock::time_point now)
+    -> std::expected<void, gfs_master::MasterStatus> {
+
+  auto write_lk = path_lock_manager_->AcquireLock(path, false, write_lock);
+  if (!write_lk) {
+    return std::unexpected(ToMasterStatus(write_lk.error()));
+  }
+  auto parse_res = ParsePathToSegment(path, false);
+
+  if (!parse_res) {
+    return std::unexpected(ToMasterStatus(parse_res.error()));
+  }
+
+  std::vector<std::string> segments = std::move(parse_res.value());
+
+  if (auto res = namespace_trie_.Exist(segments); !res) {
+    return std::unexpected(res.error());
+  }
+
+  std::string hidden_name = "";
+  const auto deleted_at_epoch_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          now.time_since_epoch())
+          .count();
+
+  for (auto &s : segments) {
+    hidden_name += s;
+    hidden_name += "_";
+  }
+  const std::uint64_t seq = hidden_seq_.fetch_add(1, std::memory_order_relaxed);
+  hidden_name += std::to_string(deleted_at_epoch_ms);
+  hidden_name += "_";
+  hidden_name += std::to_string(seq);
+
+  gfs_master::DeleteFileOp op;
+  op.set_hidden_name(hidden_name);
+  op.set_deleted_at_epoch_ms(deleted_at_epoch_ms);
+  op.set_path(std::string(path));
+  gfs_master::OpLogEntry entry;
+  *(entry.mutable_delete_file()) = std::move(op);
+
+  if (auto append_res = oplog_.Append(entry); !append_res) {
+    return std::unexpected(ToMasterStatus(append_res.error()));
+  }
+
+  if (auto res = namespace_trie_.MoveTohidden(segments, hidden_name, now);
+      !res) {
+    return std::unexpected(res.error());
+  }
+  return {};
+}
+
+inline auto MasterState::GarbageCollectHiddenFiles(
+    std::chrono::system_clock::time_point now)
+    -> std::expected<std::size_t, gfs_master::MasterStatus> {
+
+  std::chrono::system_clock::time_point cutoff =
+      now - config_.hidden_file_retention_;
+
+  std::vector<std::string> expired =
+      namespace_trie_.CollectExpiredHidden(cutoff);
+
+  for (auto &hidden_name : expired) {
+    gfs_master::EraseHiddenOp op;
+    op.set_hidden_name(hidden_name);
+    gfs_master::OpLogEntry entry;
+    *(entry.mutable_erase_hidden()) = std::move(op);
+
+    if (auto res = oplog_.Append(entry); !res) {
+      return std::unexpected(ToMasterStatus(res.error()));
+    }
+
+    auto res = namespace_trie_.EraseHidden(hidden_name);
+
+    std::unique_lock<std::mutex> lk{metadata_mutex_};
+    if (res) {
+      std::vector<std::uint64_t> erase_chunk_handles = res.value();
+
+      for (std::uint64_t chunk_handle : erase_chunk_handles) {
+        auto it = chunk_map_.find(chunk_handle);
+
+        if (it == chunk_map_.end())
+          continue;
+
+        if (it->second.ref_count_ > 0) {
+          it->second.ref_count_--;
+        }
+
+        if (it->second.ref_count_ == 0) {
+          for (auto &sid : it->second.replicas_) {
+            if (auto it_sid = server_map_.find(sid);
+                it_sid != server_map_.end()) {
+              it_sid->second.hosted_chunks_.erase(chunk_handle);
+            }
+          }
+
+          chunk_map_.erase(it);
+        }
+      }
+    }
+  }
+
+  return {};
+}
+
+inline auto MasterState::CreateCheckpoint()
+    -> std::expected<void, gfs_master::MasterStatus> {
+  std::uint64_t saved_chunk_next_handle{0};
+  std::vector<SavedChunksMetadata> saved_chunks;
+  std::vector<CheckpointTrieNodeRecord> saved_nodes;
+  std::uint64_t covered_seq{0};
+
+  NamespaceTrie::OpLogFunc func =
+      [&](const std::vector<CheckpointTrieNodeRecord> &nodes)
+      -> std::expected<void, gfs_master::MasterStatus> {
+    std::unique_lock<std::mutex> lk{metadata_mutex_};
+
+    saved_chunk_next_handle = next_chunk_handle_;
+    saved_chunks.reserve(chunk_map_.size());
+    for (const auto &[_, chunk_meta] : chunk_map_) {
+      saved_chunks.push_back(
+          SavedChunksMetadata{.chunk_handle_ = chunk_meta.chunk_handle_,
+                              .chunk_version_ = chunk_meta.chunk_version_,
+                              .ref_count_ = chunk_meta.ref_count_});
+    }
+
+    auto rot_res = oplog_.RotateToNextSeq();
+    if (!rot_res) {
+      return std::unexpected(ToMasterStatus(rot_res.error()));
+    }
+
+    covered_seq = rot_res.value();
+    saved_nodes = nodes;
+    return {};
+  };
+
+  if (auto res = namespace_trie_.ExportDfsAndRun(func); !res) {
+    return std::unexpected(res.error());
+  }
+
+  gfs_master::MasterCheckpoint ckpt;
+  ckpt.set_checkpoint_oplog_seq(covered_seq);
+  ckpt.set_next_chunk_handle(saved_chunk_next_handle);
+
+  for (const auto &c : saved_chunks) {
+    auto *proto_chunk = ckpt.add_chunks();
+    proto_chunk->set_chunk_handle(c.chunk_handle_);
+    proto_chunk->set_chunk_version(c.chunk_version_);
+    proto_chunk->set_ref_count(c.ref_count_);
+  }
+
+  for (const auto &node : saved_nodes) {
+    auto *proto_node = ckpt.add_nodes();
+    proto_node->set_segment(node.segment_);
+    proto_node->set_is_directory(node.is_directory_);
+    proto_node->set_child_count(node.child_count_);
+
+    const auto hidden_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            node.hidden_deleted_at_.time_since_epoch())
+            .count();
+    proto_node->set_hidden_deleted_at_epoch_ms(hidden_ms);
+
+    if (node.file_meta_.has_value()) {
+      auto *meta = proto_node->mutable_file_meta_data();
+      meta->set_replication_factor(node.file_meta_->replication_factor_);
+      for (std::uint64_t handle : node.file_meta_->chunk_handles_) {
+        meta->add_chunk_handles(handle);
+      }
+      meta->set_is_deleted(node.file_meta_->is_deleted_);
+      const auto deleted_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              node.file_meta_->deleted_at_.time_since_epoch())
+              .count();
+      meta->set_deleted_at_epoch_ms(deleted_ms);
+    }
+  }
+
+  if (auto save_res = oplog_.SaveCheckpoint(ckpt); !save_res) {
+    return std::unexpected(ToMasterStatus(save_res.error()));
+  }
+
+  if (auto prune_res = oplog_.DeleteSegmentsUpTo(covered_seq); !prune_res) {
+    return std::unexpected(ToMasterStatus(prune_res.error()));
   }
 
   return {};
