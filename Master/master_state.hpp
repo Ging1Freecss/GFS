@@ -163,6 +163,9 @@ public:
       -> std::expected<std::size_t, gfs_master::MasterStatus>;
 
   auto CreateCheckpoint() -> std::expected<void, gfs_master::MasterStatus>;
+  auto Recover() -> std::expected<void, gfs_master::MasterStatus>;
+  auto ApplyLogEntry(const gfs_master::OpLogEntry &entry)
+      -> std::expected<void, gfs_master::MasterStatus>;
 };
 
 inline void MasterState::AddReplicaLocked(std::uint64_t chunk_handle,
@@ -1006,5 +1009,176 @@ inline auto MasterState::CreateCheckpoint()
   }
 
   return {};
+}
+
+inline auto MasterState::Recover()
+    -> std::expected<void, gfs_master::MasterStatus> {}
+inline auto MasterState::ApplyLogEntry(const gfs_master::OpLogEntry &entry)
+    -> std::expected<void, gfs_master::MasterStatus> {
+
+  if (entry.has_mkdir()) {
+    auto parse_segment_res = ParsePathToSegment(entry.mkdir().path(), false);
+
+    if (!parse_segment_res)
+      return std::unexpected(ToMasterStatus(parse_segment_res.error()));
+
+    if (auto res = namespace_trie_.CreateDirectories(parse_segment_res.value());
+        !res) {
+      return std::unexpected(res.error());
+    }
+
+    return {};
+  } else if (entry.has_create_file()) {
+    auto parse_segment_res =
+        ParsePathToSegment(entry.create_file().path(), false);
+    if (!parse_segment_res)
+      return std::unexpected(ToMasterStatus(parse_segment_res.error()));
+
+    std::vector<std::string> segments = std::move(parse_segment_res.value());
+
+    if (segments.empty())
+      return std::unexpected(gfs_master::MasterStatus::MASTER_INVALID_PATH);
+
+    std::vector<std::string> parent_segment(segments.begin(),
+                                            segments.end() - 1);
+
+    std::unique_ptr<TrieNode> node{new TrieNode{
+        .segment_ = segments.back(),
+        .is_directory_ = false,
+        .file_meta_ = FileMetadata{
+            .replication_factor_ = entry.create_file().replication_factor()}}};
+
+    if (auto insert_res =
+            namespace_trie_.InsertNode(parent_segment, std::move(node));
+        !insert_res) {
+      return std::unexpected(insert_res.error());
+    }
+
+    return {};
+  } else if (entry.has_delete_file()) {
+    auto parse_segment_res =
+        ParsePathToSegment(entry.delete_file().path(), false);
+
+    if (!parse_segment_res)
+      return std::unexpected(ToMasterStatus(parse_segment_res.error()));
+    std::vector<std::string> segments = std::move(parse_segment_res.value());
+
+    const std::chrono::system_clock::time_point deleted_at{
+        std::chrono::milliseconds{entry.delete_file().deleted_at_epoch_ms()}};
+
+    if (auto res = namespace_trie_.MoveTohidden(
+            segments, entry.delete_file().hidden_name(), deleted_at);
+        !res) {
+      return std::unexpected(res.error());
+    }
+    return {};
+  } else if (entry.has_erase_hidden()) {
+    auto res = namespace_trie_.EraseHidden(entry.erase_hidden().hidden_name());
+
+    if (res) {
+      std::vector<std::uint64_t> erase_chunk_handles = res.value();
+
+      for (std::uint64_t chunk_handle : erase_chunk_handles) {
+        auto it = chunk_map_.find(chunk_handle);
+
+        if (it == chunk_map_.end())
+          continue;
+
+        if (it->second.ref_count_ > 0) {
+          it->second.ref_count_--;
+        }
+
+        if (it->second.ref_count_ == 0) {
+          for (auto &sid : it->second.replicas_) {
+            if (auto it_sid = server_map_.find(sid);
+                it_sid != server_map_.end()) {
+              it_sid->second.hosted_chunks_.erase(chunk_handle);
+            }
+          }
+
+          chunk_map_.erase(it);
+        }
+      }
+
+      return {};
+    }
+    return std::unexpected(res.error());
+
+  } else if (entry.has_snapshot()) {
+    std::string dst_path = std::move(entry.snapshot().dst_path());
+    std::string src_path = std::move(entry.snapshot().src_path());
+
+    auto src_segment_res = ParsePathToSegment(src_path, false);
+    auto dst_segment_res = ParsePathToSegment(dst_path, false);
+
+    std::vector<std::string> src_segments = std::move(src_segment_res.value());
+    std::vector<std::string> dst_segments = std::move(dst_segment_res.value());
+
+    if (!src_segment_res || !dst_segment_res || src_segment_res->empty() ||
+        dst_segment_res->empty())
+      return std::unexpected(gfs_master::MasterStatus::MASTER_INVALID_PATH);
+
+    auto clone_res = namespace_trie_.CloneSubtree(src_segments);
+
+    if (!clone_res)
+      return std::unexpected(clone_res.error());
+
+    auto &[cloned_root, collected_chunks] = *clone_res;
+
+    for (std::uint64_t h : collected_chunks) {
+      if (auto it = chunk_map_.find(h); it != chunk_map_.end()) {
+        it->second.ref_count_++;
+      }
+    }
+
+    std::vector<std::string> dst_dir_tree{dst_segments.begin(),
+                                          dst_segments.end() - 1};
+
+    cloned_root->segment_ = dst_segments.back();
+    if (auto res =
+            namespace_trie_.InsertNode(dst_dir_tree, std::move(cloned_root));
+        !res) {
+      return std::unexpected(res.error());
+    }
+
+    return {};
+  } else if (entry.has_allocate_chunk()) {
+    std::uint64_t chunk_handle = entry.allocate_chunk().chunk_handle();
+    std::uint64_t chunk_index = entry.allocate_chunk().chunk_index();
+    std::uint64_t next_chunk_handle =
+        entry.allocate_chunk().next_chunk_handle();
+
+    std::string file_path = std::move(entry.allocate_chunk().file_path());
+    auto parse_segment_res = ParsePathToSegment(file_path, false);
+
+    if (!parse_segment_res)
+      return std::unexpected(ToMasterStatus(parse_segment_res.error()));
+
+    std::vector<std::string> segments = std::move(parse_segment_res.value());
+
+    chunk_map_[chunk_handle] = ChunkMetadata{
+        .chunk_handle_ = chunk_handle, .chunk_version_ = 1, .ref_count_ = 1};
+
+    next_chunk_handle_ = std::max(next_chunk_handle_, next_chunk_handle);
+
+    auto append_trie_res =
+        namespace_trie_.AppendChunkHandle(segments, chunk_handle);
+
+    if (!append_trie_res) {
+      return std::unexpected(append_trie_res.error());
+    }
+    return {};
+  } else if (entry.has_set_chunk_version()) {
+    std::uint64_t chunk_handle = entry.set_chunk_version().chunk_handle();
+    std::uint64_t chunk_version = entry.set_chunk_version().new_version();
+
+    if (auto it = chunk_map_.find(chunk_handle); it != chunk_map_.end()) {
+      it->second.chunk_version_ = chunk_version;
+    } else {
+      return std::unexpected(gfs_master::MasterStatus::MASTER_NOT_FOUND);
+    }
+    return {};
+  }
+  return std::unexpected(gfs_master::MasterStatus::MASTER_INTERNAL_ERROR);
 }
 } // namespace gfs
