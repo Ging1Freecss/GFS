@@ -153,6 +153,8 @@ message UpdateChunkVersionRequest {
   uint64 new_version = 2;
 
   bool create_if_missing = 3; // true when Master just allocated a new chunk
+  bool is_primary = 4;        // true if this replica is the Primary lease holder
+  int64 lease_ttl_ms = 5;     // lease duration in ms when is_primary == true
 }
 
 message UpdateChunkVersionReply {

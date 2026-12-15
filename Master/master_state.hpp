@@ -689,7 +689,12 @@ MasterState::PrepareWriteLease(const gfs_master::GetWriteLeaseRequest &req,
     reply.needs_version_sync = false;
   } else {
     primary_id = alive_replicas.front();
-    chunk_version++;
+
+    // since if chunk newly allocated we have version 1
+    // then this code immediately increase it
+    if (!reply.chunk_newly_allocated) {
+      chunk_version++;
+    }
 
     gfs_master::SetChunkVersionOp op;
     op.set_chunk_handle(chunk_handle);
@@ -1089,8 +1094,9 @@ inline auto MasterState::Recover()
 
   for (std::uint64_t seq : *seqs_res) {
     auto replay_res = oplog_.ReplaySegment(
-        seq, [this](const gfs_master::OpLogEntry &e)
-                 -> std::expected<void, StorageError> {
+        seq,
+        [this](const gfs_master::OpLogEntry &e)
+            -> std::expected<void, StorageError> {
           if (auto r = ApplyLogEntry(e); !r) {
             return std::unexpected(StorageError::MetaCorrupted);
           }

@@ -79,7 +79,7 @@ TEST_F(MasterStateTest, CreateFileMkdirAndGetFileChunks) {
   ASSERT_TRUE(l0.has_value());
   EXPECT_TRUE(l0->chunk_newly_allocated);
   EXPECT_TRUE(l0->needs_version_sync);
-  EXPECT_EQ(l0->reply.chunk_version(), 2U);
+  EXPECT_EQ(l0->reply.chunk_version(), 1U);
   EXPECT_EQ(l0->reply.secondary_endpoint_size(), 2);
 
   lease_req.set_chunk_index(1);
@@ -177,7 +177,7 @@ TEST_F(MasterStateTest, LeaseReuseExpiryReapingAndHeartbeatReconciliation) {
   auto grant1 = state.PrepareWriteLease(req, t0);
   ASSERT_TRUE(grant1.has_value());
   EXPECT_TRUE(grant1->needs_version_sync);
-  EXPECT_EQ(grant1->reply.chunk_version(), 2U);
+  EXPECT_EQ(grant1->reply.chunk_version(), 1U);
   const std::uint64_t handle = grant1->reply.chunk_handle();
   const std::string primary_ep = grant1->reply.primary_endpoint();
   const std::string primary_id = (primary_ep == "ep1") ? "s1" : "s2";
@@ -188,7 +188,7 @@ TEST_F(MasterStateTest, LeaseReuseExpiryReapingAndHeartbeatReconciliation) {
   auto grant2 = state.PrepareWriteLease(req, t0 + std::chrono::seconds{5});
   ASSERT_TRUE(grant2.has_value());
   EXPECT_FALSE(grant2->needs_version_sync);
-  EXPECT_EQ(grant2->reply.chunk_version(), 2U);
+  EXPECT_EQ(grant2->reply.chunk_version(), 1U);
   EXPECT_EQ(grant2->reply.primary_endpoint(), primary_ep);
 
   // Lease extension via Heartbeat extends expiry past t0 + 60s.
@@ -208,12 +208,12 @@ TEST_F(MasterStateTest, LeaseReuseExpiryReapingAndHeartbeatReconciliation) {
   ASSERT_TRUE(grant3.has_value());
   EXPECT_FALSE(grant3->needs_version_sync);
 
-  // At t0 + 95s lease expires; next grant bumps version 2 -> 3.
+  // At t0 + 95s lease expires; next grant bumps version 1 -> 2.
   state.ExpireLeases(t0 + std::chrono::seconds{95});
   auto grant4 = state.PrepareWriteLease(req, t0 + std::chrono::seconds{95});
   ASSERT_TRUE(grant4.has_value());
   EXPECT_TRUE(grant4->needs_version_sync);
-  EXPECT_EQ(grant4->reply.chunk_version(), 3U);
+  EXPECT_EQ(grant4->reply.chunk_version(), 2U);
 
   // Keep other_id alive at t0 + 110s while primary times out -> reap dead.
   RegisterServer(state, other_id, other_id == "s1" ? "ep1" : "ep2",
@@ -235,9 +235,9 @@ TEST_F(MasterStateTest, LeaseReuseExpiryReapingAndHeartbeatReconciliation) {
   auto grant5 = state.PrepareWriteLease(req, t0 + std::chrono::seconds{126});
   ASSERT_TRUE(grant5.has_value());
   EXPECT_TRUE(grant5->needs_version_sync);
-  EXPECT_EQ(grant5->reply.chunk_version(), 4U);
+  EXPECT_EQ(grant5->reply.chunk_version(), 3U);
 
-  // Dead server reconnecting with stale v=2 gets delete_chunk_handles.
+  // Dead server reconnecting with stale v=1 gets delete_chunk_handles.
   gfs_master::HeartbeatRequest stale_hb;
   stale_hb.set_server_id("s1");
   stale_hb.set_endpoint("ep1");
@@ -245,7 +245,7 @@ TEST_F(MasterStateTest, LeaseReuseExpiryReapingAndHeartbeatReconciliation) {
   stale_hb.set_disk_free_bytes(1000);
   auto *cr = stale_hb.add_chunks();
   cr->set_chunk_handle(handle);
-  cr->set_chunk_version(2);
+  cr->set_chunk_version(1);
   auto stale_reply =
       state.ProcessHeartbeat(stale_hb, t0 + std::chrono::seconds{127});
   ASSERT_EQ(stale_reply.delete_chunk_handles_size(), 1);
@@ -314,7 +314,7 @@ TEST_F(MasterStateTest, SnapshotRefCountingDeleteAndGarbageCollection) {
   hb.set_disk_free_bytes(1000);
   auto *cr = hb.add_chunks();
   cr->set_chunk_handle(handle);
-  cr->set_chunk_version(2);
+  cr->set_chunk_version(1);
   auto hb_reply = state.ProcessHeartbeat(hb, steady_t0 + std::chrono::seconds{5});
   ASSERT_EQ(hb_reply.delete_chunk_handles_size(), 1);
   EXPECT_EQ(hb_reply.delete_chunk_handles(0), handle);
@@ -365,10 +365,10 @@ TEST_F(MasterStateTest, CheckpointAndCrashRecoveryPreservesAllState) {
   hb.set_disk_free_bytes(1000);
   auto *c0 = hb.add_chunks();
   c0->set_chunk_handle(handle0);
-  c0->set_chunk_version(2);
+  c0->set_chunk_version(1);
   auto *c1 = hb.add_chunks();
   c1->set_chunk_handle(handle1);
-  c1->set_chunk_version(2);
+  c1->set_chunk_version(1);
   auto hb_reply = recovered.ProcessHeartbeat(hb, steady_t0);
   EXPECT_EQ(hb_reply.delete_chunk_handles_size(), 0);
 
@@ -385,7 +385,7 @@ TEST_F(MasterStateTest, CheckpointAndCrashRecoveryPreservesAllState) {
   EXPECT_EQ(snap_reply.status(), gfs_master::MASTER_OK);
   ASSERT_EQ(snap_reply.chunks_size(), 1);
   EXPECT_EQ(snap_reply.chunks(0).chunk_handle(), handle0);
-  EXPECT_EQ(snap_reply.chunks(0).chunk_version(), 2U);
+  EXPECT_EQ(snap_reply.chunks(0).chunk_version(), 1U);
 
   greq.set_path("/dir/b");
   auto b_reply = recovered.GetFileChunks(greq);
