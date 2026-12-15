@@ -646,7 +646,7 @@ inline auto NamespaceTrie::RebuildFromDfs(
 inline auto NamespaceTrie::ExportDfsAndRun(const OpLogFunc &fn) const
     -> std::expected<void, gfs_master::MasterStatus> {
   std::shared_lock<std::shared_mutex> tree_lk{tree_mtx_};
-  fn(ExportDfs());
+  return fn(ExportDfs());
 }
 
 inline auto NamespaceTrie::Exist(const std::vector<std::string> &segments)

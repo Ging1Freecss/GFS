@@ -361,9 +361,13 @@ MasterState::ProcessHeartbeat(const gfs_master::HeartbeatRequest &req,
     } else if (c.chunk_version() == it->second.chunk_version_) {
       AddReplicaLocked(c.chunk_handle(), req.server_id());
     } else if (c.chunk_version() > it->second.chunk_version_) {
-      // TODO(Layer 5): append SetChunkVersionOp to oplog_
-      it->second.chunk_version_ = c.chunk_version();
-      AddReplicaLocked(c.chunk_handle(), req.server_id());
+      gfs_master::OpLogEntry entry;
+      entry.mutable_set_chunk_version()->set_chunk_handle(c.chunk_handle());
+      entry.mutable_set_chunk_version()->set_new_version(c.chunk_version());
+      if (oplog_.Append(entry).has_value()) {
+        it->second.chunk_version_ = c.chunk_version();
+        AddReplicaLocked(c.chunk_handle(), req.server_id());
+      }
     }
   }
 
@@ -883,6 +887,7 @@ inline auto MasterState::GarbageCollectHiddenFiles(
 
   std::vector<std::string> expired =
       namespace_trie_.CollectExpiredHidden(cutoff);
+  std::size_t erased_count = 0;
 
   for (auto &hidden_name : expired) {
     gfs_master::EraseHiddenOp op;
@@ -895,10 +900,13 @@ inline auto MasterState::GarbageCollectHiddenFiles(
     }
 
     auto res = namespace_trie_.EraseHidden(hidden_name);
+    if (!res) {
+      return std::unexpected(res.error());
+    }
 
-    std::unique_lock<std::mutex> lk{metadata_mutex_};
-    if (res) {
-      std::vector<std::uint64_t> erase_chunk_handles = res.value();
+    {
+      std::unique_lock<std::mutex> lk{metadata_mutex_};
+      const std::vector<std::uint64_t> &erase_chunk_handles = res.value();
 
       for (std::uint64_t chunk_handle : erase_chunk_handles) {
         auto it = chunk_map_.find(chunk_handle);
@@ -922,9 +930,10 @@ inline auto MasterState::GarbageCollectHiddenFiles(
         }
       }
     }
+    ++erased_count;
   }
 
-  return {};
+  return erased_count;
 }
 
 inline auto MasterState::CreateCheckpoint()
@@ -1012,7 +1021,89 @@ inline auto MasterState::CreateCheckpoint()
 }
 
 inline auto MasterState::Recover()
-    -> std::expected<void, gfs_master::MasterStatus> {}
+    -> std::expected<void, gfs_master::MasterStatus> {
+  auto ckpt_res = oplog_.LoadCheckpoint();
+  if (!ckpt_res) {
+    return std::unexpected(ToMasterStatus(ckpt_res.error()));
+  }
+
+  std::uint64_t base_seq = 0;
+
+  if (ckpt_res->has_value()) {
+    const gfs_master::MasterCheckpoint &ckpt = ckpt_res->value();
+    std::vector<CheckpointTrieNodeRecord> records;
+    records.reserve(static_cast<std::size_t>(ckpt.nodes_size()));
+
+    for (const auto &node : ckpt.nodes()) {
+      CheckpointTrieNodeRecord rec;
+      rec.segment_ = node.segment();
+      rec.is_directory_ = node.is_directory();
+      rec.child_count_ = node.child_count();
+      rec.hidden_deleted_at_ = std::chrono::system_clock::time_point{
+          std::chrono::milliseconds{node.hidden_deleted_at_epoch_ms()}};
+
+      if (!node.is_directory() || node.has_file_meta_data()) {
+        const auto &pm = node.file_meta_data();
+        FileMetadata fm;
+        fm.replication_factor_ = pm.replication_factor();
+        fm.chunk_handles_.assign(pm.chunk_handles().begin(),
+                                 pm.chunk_handles().end());
+        fm.is_deleted_ = pm.is_deleted();
+        fm.deleted_at_ = std::chrono::system_clock::time_point{
+            std::chrono::milliseconds{pm.deleted_at_epoch_ms()}};
+        rec.file_meta_ = std::move(fm);
+      }
+
+      records.push_back(std::move(rec));
+    }
+
+    if (auto rebuild_res = namespace_trie_.RebuildFromDfs(records);
+        !rebuild_res) {
+      return std::unexpected(rebuild_res.error());
+    }
+
+    {
+      std::unique_lock<std::mutex> lk{metadata_mutex_};
+      chunk_map_.clear();
+      next_chunk_handle_ = ckpt.next_chunk_handle();
+      for (const auto &c : ckpt.chunks()) {
+        chunk_map_[c.chunk_handle()] = ChunkMetadata{
+            .chunk_handle_ = c.chunk_handle(),
+            .chunk_version_ = c.chunk_version(),
+            .ref_count_ = c.ref_count(),
+        };
+      }
+    }
+
+    base_seq = ckpt.checkpoint_oplog_seq();
+  }
+
+  if (auto del_res = oplog_.DeleteSegmentsUpTo(base_seq); !del_res) {
+    return std::unexpected(ToMasterStatus(del_res.error()));
+  }
+
+  auto seqs_res = oplog_.ListLogSequences();
+  if (!seqs_res) {
+    return std::unexpected(ToMasterStatus(seqs_res.error()));
+  }
+
+  for (std::uint64_t seq : *seqs_res) {
+    auto replay_res = oplog_.ReplaySegment(
+        seq, [this](const gfs_master::OpLogEntry &e)
+                 -> std::expected<void, StorageError> {
+          if (auto r = ApplyLogEntry(e); !r) {
+            return std::unexpected(StorageError::MetaCorrupted);
+          }
+          return {};
+        });
+    if (!replay_res) {
+      return std::unexpected(ToMasterStatus(replay_res.error()));
+    }
+  }
+
+  oplog_.SetCurrentSeq(seqs_res->empty() ? (base_seq + 1) : seqs_res->back());
+  return {};
+}
 inline auto MasterState::ApplyLogEntry(const gfs_master::OpLogEntry &entry)
     -> std::expected<void, gfs_master::MasterStatus> {
 
@@ -1111,12 +1202,16 @@ inline auto MasterState::ApplyLogEntry(const gfs_master::OpLogEntry &entry)
     auto src_segment_res = ParsePathToSegment(src_path, false);
     auto dst_segment_res = ParsePathToSegment(dst_path, false);
 
+    if (!src_segment_res || !dst_segment_res) {
+      return std::unexpected(gfs_master::MasterStatus::MASTER_INVALID_PATH);
+    }
+
     std::vector<std::string> src_segments = std::move(src_segment_res.value());
     std::vector<std::string> dst_segments = std::move(dst_segment_res.value());
 
-    if (!src_segment_res || !dst_segment_res || src_segment_res->empty() ||
-        dst_segment_res->empty())
+    if (src_segments.empty() || dst_segments.empty()) {
       return std::unexpected(gfs_master::MasterStatus::MASTER_INVALID_PATH);
+    }
 
     auto clone_res = namespace_trie_.CloneSubtree(src_segments);
 
@@ -1144,7 +1239,6 @@ inline auto MasterState::ApplyLogEntry(const gfs_master::OpLogEntry &entry)
     return {};
   } else if (entry.has_allocate_chunk()) {
     std::uint64_t chunk_handle = entry.allocate_chunk().chunk_handle();
-    std::uint64_t chunk_index = entry.allocate_chunk().chunk_index();
     std::uint64_t next_chunk_handle =
         entry.allocate_chunk().next_chunk_handle();
 
