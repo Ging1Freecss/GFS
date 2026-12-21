@@ -439,6 +439,10 @@ inline auto ChunkStore::update_version(chunk_handle_type chunk_handle,
   }
 
   chunk_version_type old_chunk_version = it->second.chunk_version;
+
+  if (chunk_version < old_chunk_version) {
+    return std::unexpected<StorageError>(StorageError::StaleVersion);
+  }
   it->second.chunk_version = chunk_version;
 
   if (auto res = flush_meta(chunk_handle, it->second); !res) {

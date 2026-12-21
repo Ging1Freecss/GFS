@@ -18,6 +18,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -165,6 +166,12 @@ public:
   auto CreateCheckpoint() -> std::expected<void, gfs_master::MasterStatus>;
   auto Recover() -> std::expected<void, gfs_master::MasterStatus>;
   auto ApplyLogEntry(const gfs_master::OpLogEntry &entry)
+      -> std::expected<void, gfs_master::MasterStatus>;
+
+  // use when primary fails , to remove lease
+  auto ClearLeaseIfMatch(std::uint64_t chunk_handle,
+                         std::string_view primary_endpoint,
+                         std::uint64_t version)
       -> std::expected<void, gfs_master::MasterStatus>;
 };
 
@@ -1280,5 +1287,26 @@ inline auto MasterState::ApplyLogEntry(const gfs_master::OpLogEntry &entry)
     return {};
   }
   return std::unexpected(gfs_master::MasterStatus::MASTER_INTERNAL_ERROR);
+}
+
+inline auto MasterState::ClearLeaseIfMatch(std::uint64_t chunk_handle,
+                                           std::string_view primary_endpoint,
+                                           std::uint64_t version)
+    -> std::expected<void, gfs_master::MasterStatus> {
+  std::unique_lock<std::mutex> lk{metadata_mutex_};
+
+  auto it = chunk_map_.find(chunk_handle);
+
+  if (it == chunk_map_.end()) {
+    return std::unexpected(gfs_master::MasterStatus::MASTER_NOT_FOUND);
+  }
+
+  if (it->second.chunk_version_ == version &&
+      it->second.lease_holder_ == primary_endpoint) {
+    chunk_map_.erase(it);
+    return {};
+  }
+
+  return std::unexpected(gfs_master::MasterStatus::MASTER_INVALID_PATH);
 }
 } // namespace gfs
