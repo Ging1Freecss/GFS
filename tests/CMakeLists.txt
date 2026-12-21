@@ -59,6 +59,8 @@ target_link_libraries(master_oplog_test
 
 add_executable(master_state_test
     master_state_test.cpp
+    ${CMAKE_SOURCE_DIR}/Master/master_state_meta.cpp
+    ${CMAKE_SOURCE_DIR}/Master/master_state_ops.cpp
 )
 
 target_include_directories(master_state_test
