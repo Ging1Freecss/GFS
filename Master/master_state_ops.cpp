@@ -167,9 +167,8 @@ auto MasterState::Mkdir(const std::filesystem::path &path)
   return {};
 }
 
-auto MasterState::GetFileChunks(
-    const gfs_master::GetFileChunksRequest &req) const
-    -> gfs_master::GetFileChunksReply {
+auto MasterState::GetFileChunks(const gfs_master::GetFileChunksRequest &req)
+    const -> gfs_master::GetFileChunksReply {
   auto lock_res = path_lock_manager_->AcquireLock(req.path(), false, read_lock);
   gfs_master::GetFileChunksReply reply;
 
@@ -396,6 +395,7 @@ auto MasterState::PrepareWriteLease(const gfs_master::GetWriteLeaseRequest &req,
       return std::unexpected(error_reply);
     }
 
+    // update chunk_map_
     chunk_meta.chunk_version_ = chunk_version;
     chunk_meta.lease_holder_ = primary_id;
     chunk_meta.lease_expiry_ = now + config_.lease_timeout_;
