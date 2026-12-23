@@ -35,8 +35,8 @@ MasterServer::MasterServer(Passkey, std::string host,
     : host_(std::move(host)), register_signals_(register_signals),
       watchdog_interval_(watchdog_interval),
       control_work_guard_(asio::make_work_guard(control_io_context_)),
-      thread_pool_(num_threads),
-      timer_(control_io_context_), state_(std::move(state)) {
+      thread_pool_(num_threads), timer_(control_io_context_),
+      state_(std::move(state)) {
 
   grpc::ServerBuilder builder;
 
@@ -199,8 +199,8 @@ auto MasterServer::handle_heart_beat(HeartbeatRPC &rpc,
     -> asio::awaitable<void> {
   auto reply = co_await asio::co_spawn(
       thread_pool_,
-      [self = shared_from_this(), req = request]()
-          -> asio::awaitable<gfs_master::HeartbeatReply> {
+      [self = shared_from_this(),
+       req = request]() -> asio::awaitable<gfs_master::HeartbeatReply> {
         co_return self->state_->ProcessHeartbeat(
             req, std::chrono::steady_clock::now());
       },
@@ -225,7 +225,8 @@ auto MasterServer::sync_version_to_replicas(
     const gfs_master::GetWriteLeaseReply &reply, bool create_if_missing)
     -> asio::awaitable<std::optional<SyncSummary>> {
   std::vector<std::string> targets;
-  targets.reserve(1 + static_cast<std::size_t>(reply.secondary_endpoint_size()));
+  targets.reserve(1 +
+                  static_cast<std::size_t>(reply.secondary_endpoint_size()));
   targets.push_back(reply.primary_endpoint());
   targets.insert(targets.end(), reply.secondary_endpoint().begin(),
                  reply.secondary_endpoint().end());
@@ -284,6 +285,8 @@ auto MasterServer::sync_version_to_replicas(
       summary.is_primary_ok = ok;
     } else if (ok) {
       summary.healthy_secondaries.push_back(endpoint);
+    } else {
+      summary.failed_secondaries.push_back(endpoint);
     }
   }
 
@@ -321,8 +324,9 @@ auto MasterServer::handle_get_write_lease(
     auto res = co_await asio::co_spawn(
         thread_pool_,
         [self = shared_from_this(), req = request]()
-            -> asio::awaitable<std::expected<MasterState::PrepareWriteLeaseResult,
-                                             gfs_master::GetWriteLeaseReply>> {
+            -> asio::awaitable<
+                std::expected<MasterState::PrepareWriteLeaseResult,
+                              gfs_master::GetWriteLeaseReply>> {
           co_return self->state_->PrepareWriteLease(
               req, std::chrono::steady_clock::now());
         },
@@ -387,6 +391,19 @@ auto MasterServer::handle_get_write_lease(
       reply_err.set_error_message("error in updating chunk version");
       co_await rpc.finish(reply_err, grpc::Status::OK);
       co_return;
+    }
+
+    if (!sync->failed_secondaries.empty()) {
+      co_await asio::co_spawn(
+          thread_pool_,
+          [self = shared_from_this(), handle,
+           failed = sync->failed_secondaries]() -> asio::awaitable<void> {
+            for (const std::string &ep : failed) {
+              self->state_->RemoveReplicaByEndpoint(handle, ep);
+            }
+            co_return;
+          },
+          asio::use_awaitable);
     }
 
     result.reply.mutable_secondary_endpoint()->Clear();

@@ -54,6 +54,7 @@ private:
   struct SyncSummary {
     bool is_primary_ok{false};
     std::vector<std::string> healthy_secondaries;
+    std::vector<std::string> failed_secondaries;
   };
   auto sync_version_to_replicas(const gfs_master::GetWriteLeaseReply &reply,
                                 bool create_if_missing)

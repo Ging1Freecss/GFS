@@ -36,6 +36,17 @@ void MasterState::RemoveReplicaLocked(std::uint64_t chunk_handle,
   }
 }
 
+void MasterState::RemoveReplicaByEndpoint(std::uint64_t chunk_handle,
+                                          std::string_view endpoint) {
+  std::unique_lock<std::mutex> lk{metadata_mutex_};
+  for (const auto &[server_id, info] : server_map_) {
+    if (info.endpoint_ == endpoint) {
+      RemoveReplicaLocked(chunk_handle, server_id);
+      return;
+    }
+  }
+}
+
 auto MasterState::SelectReplicasForNewChunkLocked(
     std::uint64_t replication_factor, std::chrono::steady_clock::time_point now)
     -> std::expected<std::vector<std::string>, gfs_master::MasterStatus> {
@@ -166,6 +177,17 @@ void MasterState::ExpireLeases(std::chrono::steady_clock::time_point now) {
       meta.lease_expiry_ = {};
     }
   }
+}
+
+auto MasterState::AliveServerCount() const -> std::size_t {
+  std::unique_lock<std::mutex> lk{metadata_mutex_};
+  std::size_t count = 0;
+  for (const auto &[_, info] : server_map_) {
+    if (info.is_alive_) {
+      ++count;
+    }
+  }
+  return count;
 }
 
 auto MasterState::ClearLeaseIfMatch(std::uint64_t chunk_handle,

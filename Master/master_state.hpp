@@ -95,6 +95,8 @@ public:
   // --- Metadata / replica / lease helpers (master_state_meta.cpp) ---
   void AddReplicaLocked(std::uint64_t chunk_handle, std::string server_id);
   void RemoveReplicaLocked(std::uint64_t chunk_handle, std::string server_id);
+  void RemoveReplicaByEndpoint(std::uint64_t chunk_handle,
+                               std::string_view endpoint);
 
   auto
   SelectReplicasForNewChunkLocked(std::uint64_t replication_factor,
@@ -103,6 +105,7 @@ public:
 
   void ReapDeadChunkservers(std::chrono::steady_clock::time_point now);
   void ExpireLeases(std::chrono::steady_clock::time_point now);
+  [[nodiscard]] auto AliveServerCount() const -> std::size_t;
 
   // use when primary fails , to remove lease
   auto ClearLeaseIfMatch(std::uint64_t chunk_handle,
