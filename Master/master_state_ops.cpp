@@ -42,17 +42,26 @@ auto MasterState::ProcessHeartbeat(const gfs_master::HeartbeatRequest &req,
     auto it = chunk_map_.find(c.chunk_handle());
 
     if (it == chunk_map_.end() || c.is_corrupted()) {
+      // corrupt or not found
       RemoveReplicaLocked(c.chunk_handle(), req.server_id());
       reply.add_delete_chunk_handles(c.chunk_handle());
+
     } else if (c.chunk_version() < it->second.chunk_version_) {
+      // stale version
       RemoveReplicaLocked(c.chunk_handle(), req.server_id());
       reply.add_delete_chunk_handles(c.chunk_handle());
+
     } else if (c.chunk_version() == it->second.chunk_version_) {
+      // just insert, if already there not a issue to use AddReplicaLocked
       AddReplicaLocked(c.chunk_handle(), req.server_id());
     } else if (c.chunk_version() > it->second.chunk_version_) {
+
+      // master has stale version, so change the chunk_version also add this in
+      // op_log
       gfs_master::OpLogEntry entry;
       entry.mutable_set_chunk_version()->set_chunk_handle(c.chunk_handle());
       entry.mutable_set_chunk_version()->set_new_version(c.chunk_version());
+
       if (oplog_.Append(entry).has_value()) {
         it->second.chunk_version_ = c.chunk_version();
         AddReplicaLocked(c.chunk_handle(), req.server_id());
