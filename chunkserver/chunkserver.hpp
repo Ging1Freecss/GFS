@@ -8,6 +8,7 @@
 #include "server_shutdown.hpp"
 #include "storage/chunk_store.hpp"
 #include "storage/mutation_data_cache.hpp"
+#include <agrpc/default_server_rpc_traits.hpp>
 #include <agrpc/detail/forward.hpp>
 #include <atomic>
 #include <boost/asio/awaitable.hpp>
@@ -37,8 +38,13 @@ public:
       agrpc::ServerRPC<&gfs_chunkserver::ChunkserverService::AsyncService::
                            RequestUpdateChunkVersion>;
 
+  struct PushDataRPCTraits : agrpc::DefaultServerRPCTraits {
+    static constexpr bool NOTIFY_WHEN_DONE = true;
+  };
+
   using PushDataRPC = agrpc::ServerRPC<
-      &gfs_chunkserver::ChunkserverService::AsyncService::RequestPushData>;
+      &gfs_chunkserver::ChunkserverService::AsyncService::RequestPushData,
+      PushDataRPCTraits>;
 
   using ClientStreamingPushDataRPC = agrpc::ClientRPC<
       &gfs_chunkserver::ChunkserverService::Stub::PrepareAsyncPushData>;

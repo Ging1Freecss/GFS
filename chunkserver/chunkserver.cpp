@@ -118,16 +118,6 @@ void Chunkserver::register_handlers() {
       },
       helper::RethrowFirstArg{});
 
-  agrpc::register_awaitable_rpc_handler<UpdateChunkVersionRPC>(
-      *control_grpc_context_, chunkserver_service_,
-      [self = shared_from_this()](
-          UpdateChunkVersionRPC &rpc,
-          gfs_chunkserver::UpdateChunkVersionRequest &request)
-          -> asio::awaitable<void> {
-        co_await self->handle_update_chunk_version(rpc, request);
-      },
-      helper::RethrowFirstArg{});
-
   agrpc::register_awaitable_rpc_handler<PushDataRPC>(
       *data_grpc_context_, chunkserver_service_,
       [self = shared_from_this()](PushDataRPC &rpc) -> asio::awaitable<void> {
@@ -397,7 +387,7 @@ auto Chunkserver::handle_client_streaming_push_data(PushDataRPC &rpc)
       buffer.append(slice.payload());
     }
 
-    if (rpc.context().IsCancelled()) {
+    if (rpc.is_done()) {
       co_await rpc.finish_with_error(grpc::Status(
           grpc::StatusCode::CANCELLED, "PushData stream cancelled by client"));
       co_return;
@@ -580,7 +570,7 @@ auto Chunkserver::handle_client_streaming_push_data(PushDataRPC &rpc)
       }
     }
 
-    const bool upstream_cancelled = rpc.context().IsCancelled();
+    const bool upstream_cancelled = rpc.is_done();
 
     // other than buffer.size() != total_bytes, rest are for making sure
     // we don't misdiagnose
