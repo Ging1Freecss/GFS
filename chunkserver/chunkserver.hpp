@@ -7,6 +7,7 @@
 #include "gfs_master.pb.h"
 #include "server_shutdown.hpp"
 #include "storage/chunk_store.hpp"
+#include "storage/mutation_data_cache.hpp"
 #include <agrpc/detail/forward.hpp>
 #include <atomic>
 #include <boost/asio/awaitable.hpp>
@@ -17,10 +18,12 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <filesystem>
 #include <grpcpp/server.h>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 
@@ -33,6 +36,12 @@ public:
   using UpdateChunkVersionRPC =
       agrpc::ServerRPC<&gfs_chunkserver::ChunkserverService::AsyncService::
                            RequestUpdateChunkVersion>;
+
+  using PushDataRPC = agrpc::ServerRPC<
+      &gfs_chunkserver::ChunkserverService::AsyncService::RequestPushData>;
+
+  using ClientStreamingPushDataRPC = agrpc::ClientRPC<
+      &gfs_chunkserver::ChunkserverService::Stub::PrepareAsyncPushData>;
 
 private:
   struct Passkey {
@@ -54,6 +63,9 @@ private:
     */
     bool dirty_since_last_hb{false}; // stays false in Step 4 so leases expire!
   };
+
+  auto get_or_create_stub(const std::string &endpoint)
+      -> gfs_chunkserver::ChunkserverService::Stub *;
 
 public:
   static auto create(std::string server_id, std::string rack_id,
@@ -89,6 +101,14 @@ public:
       gfs_chunkserver::UpdateChunkVersionRequest &request)
       -> asio::awaitable<void>;
 
+  auto handle_client_streaming_push_data(PushDataRPC &rpc)
+      -> asio::awaitable<void>;
+
+  auto poll_push_data(gfs_chunkserver::DataSlice &data, std::string &endpoint,
+                      gfs_chunkserver::PushHeader &header,
+                      ClientStreamingPushDataRPC &rpc)
+      -> asio::awaitable<std::expected<void, gfs_chunkserver::MutationStatus>>;
+
   auto start_heart_beats() -> asio::awaitable<void>;
 
   [[nodiscard]] auto port() const noexcept -> int { return bound_port_; }
@@ -98,6 +118,10 @@ public:
   }
   [[nodiscard]] auto server_id() const noexcept -> const std::string & {
     return server_id_;
+  }
+  [[nodiscard]] auto mutation_cache() const noexcept
+      -> const std::shared_ptr<MutationDataCache> & {
+    return mutation_cache_;
   }
 
 private:
@@ -112,6 +136,9 @@ private:
   GfsConfig config_;
   bool register_signals_{true};
   std::atomic<bool> stopped_{false};
+
+  // mutation cache used during PushData
+  std::shared_ptr<MutationDataCache> mutation_cache_;
 
   // gRPC services / stubs
   gfs_chunkserver::ChunkserverService::AsyncService chunkserver_service_;
@@ -143,6 +170,11 @@ private:
   // Storage & lease state (active_leases_ accessed on control context only)
   ChunkStore chunk_store_;
   std::unordered_map<std::uint64_t, ActiveLease> active_leases_;
+
+  // hash map to map {endpoint of chunkserver -> Stub}
+  std::unordered_map<std::string,
+                     std::unique_ptr<gfs_chunkserver::ChunkserverService::Stub>>
+      stub_cache_;
 };
 
 } // namespace gfs

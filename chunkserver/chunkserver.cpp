@@ -1,18 +1,31 @@
 #include "chunkserver.hpp"
 #include "common/status_mapping.hpp"
+#include "gfs_chunkserver.grpc.pb.h"
+#include "gfs_chunkserver.pb.h"
 #include "gfs_master.pb.h"
 #include "helper.hpp"
 #include "storage/error.hpp"
+#include "storage/mutation_data_cache.hpp"
 
 #include <agrpc/client_rpc.hpp>
+#include <agrpc/detail/forward.hpp>
 #include <agrpc/register_awaitable_rpc_handler.hpp>
 #include <agrpc/run.hpp>
+#include <boost/asio/as_tuple.hpp>
 #include <boost/asio/awaitable.hpp>
+#include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/co_spawn.hpp>
+#include <boost/asio/deferred.hpp>
 #include <boost/asio/detached.hpp>
+#include <boost/asio/dispatch.hpp>
+#include <boost/asio/experimental/awaitable_operators.hpp>
+#include <boost/asio/experimental/channel_error.hpp>
+#include <boost/asio/experimental/concurrent_channel.hpp>
+#include <boost/asio/experimental/parallel_group.hpp>
 #include <boost/asio/redirect_error.hpp>
 #include <boost/asio/strand.hpp>
 #include <boost/asio/use_awaitable.hpp>
+#include <boost/system/detail/error_code.hpp>
 #include <chrono>
 #include <expected>
 #include <filesystem>
@@ -39,6 +52,7 @@ Chunkserver::Chunkserver(Passkey, std::string server_id, std::string rack_id,
       data_dir_(std::move(data_dir)), host_(std::move(host)),
       master_endpoint_(std::move(master_endpoint)), config_(std::move(config)),
       register_signals_(register_signals),
+      mutation_cache_(MutationDataCache::create(config_)),
       master_stub_(gfs_master::MasterService::NewStub(grpc::CreateChannel(
           master_endpoint_, grpc::InsecureChannelCredentials()))),
       control_work_guard_(asio::make_work_guard(control_io_context_)),
@@ -101,6 +115,23 @@ void Chunkserver::register_handlers() {
           gfs_chunkserver::UpdateChunkVersionRequest &request)
           -> asio::awaitable<void> {
         co_await self->handle_update_chunk_version(rpc, request);
+      },
+      helper::RethrowFirstArg{});
+
+  agrpc::register_awaitable_rpc_handler<UpdateChunkVersionRPC>(
+      *control_grpc_context_, chunkserver_service_,
+      [self = shared_from_this()](
+          UpdateChunkVersionRPC &rpc,
+          gfs_chunkserver::UpdateChunkVersionRequest &request)
+          -> asio::awaitable<void> {
+        co_await self->handle_update_chunk_version(rpc, request);
+      },
+      helper::RethrowFirstArg{});
+
+  agrpc::register_awaitable_rpc_handler<PushDataRPC>(
+      *data_grpc_context_, chunkserver_service_,
+      [self = shared_from_this()](PushDataRPC &rpc) -> asio::awaitable<void> {
+        co_await self->handle_client_streaming_push_data(rpc);
       },
       helper::RethrowFirstArg{});
 }
@@ -184,30 +215,6 @@ auto Chunkserver::handle_update_chunk_version(
   co_await rpc.finish(reply, grpc::Status::OK);
 }
 
-/*
-  message HeartbeatRequest {
-  string server_id = 1;
-  string endpoint = 2; // advertised host:port
-
-  // which rack the server lives in so
-  // placement policy can spread the 3
-  // replicas across different racks
-  string rack_id = 3;
-
-  // remaining local disk space , the master
-  // uses this for creattion and rebalancing
-  uint64 disk_free_bytes = 4;
-
-
-  bool is_full_report = 5;
-
-  repeated ChunkReport chunks = 6;
-
-  // chunkserver put its chunk handle for which it is primary
-  repeated uint64 lease_extend_handles = 7;
-}
-*/
-
 auto Chunkserver::start_heart_beats() -> asio::awaitable<void> {
   using HeartbeatRPC =
       agrpc::ClientRPC<&gfs_master::MasterService::Stub::PrepareAsyncHeartbeat>;
@@ -222,7 +229,8 @@ auto Chunkserver::start_heart_beats() -> asio::awaitable<void> {
     request.set_rack_id(rack_id_);
 
     std::error_code fs_ec;
-    std::uint64_t disk_free = std::filesystem::space(data_dir_, fs_ec).available;
+    std::uint64_t disk_free =
+        std::filesystem::space(data_dir_, fs_ec).available;
     if (fs_ec) {
       disk_free = 0;
     }
@@ -321,4 +329,335 @@ auto Chunkserver::start_heart_beats() -> asio::awaitable<void> {
   }
 }
 
+auto Chunkserver::get_or_create_stub(const std::string &endpoint)
+    -> gfs_chunkserver::ChunkserverService::Stub * {
+  auto it = stub_cache_.find(endpoint);
+  if (it == stub_cache_.end()) {
+    auto channel =
+        grpc::CreateChannel(endpoint, grpc::InsecureChannelCredentials());
+    auto stub = gfs_chunkserver::ChunkserverService::NewStub(channel);
+    auto [inserted, _] = stub_cache_.emplace(endpoint, std::move(stub));
+    return inserted->second.get();
+  }
+  return it->second.get();
+}
+
+auto Chunkserver::handle_client_streaming_push_data(PushDataRPC &rpc)
+    -> asio::awaitable<void> {
+  co_await asio::this_coro::throw_if_cancelled(false);
+  co_await asio::this_coro::reset_cancellation_state(
+      asio::enable_total_cancellation());
+  const auto &metadata = rpc.context().client_metadata();
+
+  gfs_chunkserver::PushHeader header;
+  if (auto it = metadata.find("x-gfs-push-header-bin"); it != metadata.end()) {
+    if (!header.ParseFromArray(it->second.data(),
+                               static_cast<int>(it->second.length()))) {
+      co_await rpc.finish_with_error(
+          grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                       "Failed to parse x-gfs-push-header-bin"));
+      co_return;
+    }
+  } else {
+    co_await rpc.finish_with_error(
+        grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                     "Missing x-gfs-push-header-bin metadata"));
+    co_return;
+  }
+
+  std::string data_id = header.data_id();
+  std::uint64_t total_bytes = header.total_bytes();
+
+  std::vector<std::string> forward_chain{header.forward_chain().begin(),
+                                         header.forward_chain().end()};
+
+  if (data_id.empty() || total_bytes == 0 ||
+      total_bytes > config_.chunk_size_bytes_ ||
+      total_bytes > config_.mutation_cache_max_bytes_) {
+    co_await rpc.finish_with_error(
+        grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                     "header meta data failed validation"));
+    co_return;
+  }
+
+  std::string buffer;
+  buffer.reserve(total_bytes);
+
+  // last in the daisy chain
+  if (forward_chain.empty()) {
+    gfs_chunkserver::DataSlice slice;
+    while (co_await rpc.read(slice)) {
+      if (buffer.size() + slice.payload().size() > total_bytes) {
+        co_await rpc.finish_with_error(
+            grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                         "out of bound error , in total data provided"));
+        co_return;
+      }
+
+      buffer.append(slice.payload());
+    }
+
+    if (rpc.context().IsCancelled()) {
+      co_await rpc.finish_with_error(grpc::Status(
+          grpc::StatusCode::CANCELLED, "PushData stream cancelled by client"));
+      co_return;
+    }
+
+    if (buffer.size() != total_bytes) {
+      co_await rpc.finish_with_error(
+          grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                       "PushData stream truncated before total_bytes"));
+      co_return;
+    }
+
+    auto res = co_await asio::co_spawn(
+        thread_pool_,
+        [self = shared_from_this(), data_id, payload = std::move(buffer)]()
+            -> asio::awaitable<std::expected<void, StorageError>> {
+          co_return self->mutation_cache_->put(data_id, std::move(payload));
+        },
+        asio::use_awaitable);
+
+    if (!res) {
+      gfs_chunkserver::PushAck response;
+      response.set_ok(false);
+      response.set_error_message("error in inserting into mutation cache");
+      co_await rpc.finish(response, grpc::Status::OK);
+      co_return;
+    }
+
+    gfs_chunkserver::PushAck response;
+    response.set_ok(true);
+
+    co_await rpc.finish(response, grpc::Status::OK);
+    co_return;
+  } else {
+
+    // somewhere inside the daisy chain
+    // so we write to mutation cache and write to next chunkserver as well
+    using SliceChannel = asio::experimental::concurrent_channel<void(
+        boost::system::error_code, gfs_chunkserver::DataSlice)>;
+
+    using DoneChannel = asio::experimental::concurrent_channel<void(
+        boost::system::error_code, grpc::Status)>;
+
+    auto ex = co_await boost::asio::this_coro::executor;
+    auto slice_channel = std::make_shared<SliceChannel>(
+        ex, 64); // 64 * 64 KB = 4 MB backpressure buffer
+    auto done_channel = std::make_shared<DoneChannel>(ex, 1);
+
+    auto fwd_channel = std::make_shared<asio::cancellation_signal>();
+
+    const std::string next_hop = forward_chain[0];
+    if (next_hop.empty() || next_hop == advertised_endpoint_) {
+      co_await rpc.finish_with_error(
+          grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                       "invalid next_hop in forward_chain"));
+      co_return;
+    }
+
+    gfs_chunkserver::PushHeader out_header;
+    out_header.set_data_id(data_id);
+    out_header.set_total_bytes(total_bytes);
+    for (std::size_t i = 1; i < forward_chain.size(); ++i) {
+      out_header.add_forward_chain(forward_chain[i]);
+    }
+
+    // coroutine to write to next server
+    asio::co_spawn(
+        ex,
+        [next_hop, out_header = std::move(out_header), done_channel,
+         slice_channel, grpc_context = data_grpc_context_.get(), fwd_channel,
+         self = shared_from_this()]() -> asio::awaitable<void> {
+          // disable throwing and let error just flow
+          co_await asio::this_coro::throw_if_cancelled(false);
+          co_await asio::this_coro::reset_cancellation_state(
+              asio::enable_total_cancellation());
+
+          ClientStreamingPushDataRPC out_rpc{*grpc_context};
+
+          out_rpc.context().AddMetadata("x-gfs-push-header-bin",
+                                        out_header.SerializeAsString());
+          out_rpc.context().set_deadline(std::chrono::system_clock::now() +
+                                         std::chrono::seconds(60));
+
+          gfs_chunkserver::ChunkserverService::Stub *stub =
+              self->get_or_create_stub(next_hop);
+
+          gfs_chunkserver::PushAck response;
+          bool start_ok = co_await out_rpc.start(*stub, response);
+
+          if (!start_ok) {
+            co_await asio::this_coro::reset_cancellation_state(
+                asio::disable_cancellation());
+            slice_channel->close();
+            grpc::Status status = co_await out_rpc.finish();
+            if (status.ok()) {
+              status = grpc::Status(grpc::StatusCode::UNAVAILABLE,
+                                    "failed to start downstream PushData RPC");
+            }
+            co_await done_channel->async_send(
+                boost::system::error_code{}, std::move(status),
+                asio::as_tuple(asio::use_awaitable));
+            done_channel->close();
+            co_return;
+          }
+
+          bool error_happen = false;
+
+          // send data to next chunkserver
+          while (true) {
+            auto [ec, payload] = co_await slice_channel->async_receive(
+                asio::as_tuple(boost::asio::use_awaitable));
+
+            if (ec) {
+              if (ec == boost::asio::experimental::error::channel_closed) {
+                break; // EOF
+              }
+
+              out_rpc.cancel();
+              error_happen = true;
+              break;
+            }
+            bool ok = co_await out_rpc.write(payload);
+
+            if (!ok) {
+              slice_channel->close();
+              error_happen = true;
+              break;
+            }
+          }
+
+          co_await asio::this_coro::reset_cancellation_state(
+              asio::disable_cancellation());
+
+          grpc::Status status = co_await out_rpc.finish();
+          if (status.ok() && !error_happen && !response.ok()) {
+            status = grpc::Status(grpc::StatusCode::ABORTED,
+                                  response.error_message().empty()
+                                      ? "downstream PushAck returned ok=false"
+                                      : response.error_message());
+          }
+
+          if (error_happen) {
+            slice_channel->close();
+          }
+          co_await done_channel->async_send(
+              boost::system::error_code{}, std::move(status),
+              asio::as_tuple(asio::use_awaitable));
+
+          done_channel->close();
+        },
+        asio::bind_cancellation_slot(
+            fwd_channel->slot(),
+            [done_channel, slice_channel, fwd_channel](std::exception_ptr ep) {
+              if (ep) {
+                slice_channel->close();
+                done_channel->try_send(boost::system::error_code{},
+                                       grpc::Status::CANCELLED);
+                done_channel->close();
+              }
+            }));
+
+    gfs_chunkserver::DataSlice slice;
+    bool error_in_sending = false;
+    bool overflow = false;
+
+    while (co_await rpc.read(slice)) {
+      if (buffer.size() + slice.payload().size() > total_bytes) {
+        overflow = true;
+        break;
+      }
+
+      buffer.append(slice.payload());
+
+      auto [send_ec] = co_await slice_channel->async_send(
+          boost::system::error_code{}, std::move(slice),
+          asio::as_tuple(asio::use_awaitable));
+      if (send_ec) {
+        error_in_sending = true;
+        break;
+      }
+    }
+
+    const bool upstream_cancelled = rpc.context().IsCancelled();
+
+    // other than buffer.size() != total_bytes, rest are for making sure
+    // we don't misdiagnose
+
+    const bool truncated =
+        (!error_in_sending && !overflow && !upstream_cancelled &&
+         buffer.size() != total_bytes);
+
+    if (overflow || upstream_cancelled || truncated) {
+      fwd_channel->emit(asio::cancellation_type::terminal);
+      slice_channel->cancel();
+      slice_channel->close();
+      co_await done_channel->async_receive(asio::as_tuple(asio::use_awaitable));
+
+      if (overflow) {
+        co_await rpc.finish_with_error(
+            grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                         "out of bound error , in total data provided"));
+      } else if (upstream_cancelled) {
+        co_await rpc.finish_with_error(
+            grpc::Status(grpc::StatusCode::CANCELLED,
+                         "PushData stream cancelled by client"));
+      } else {
+        co_await rpc.finish_with_error(
+            grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                         "PushData stream truncated before total_bytes"));
+      }
+      co_return;
+    }
+
+    slice_channel->close();
+    auto [ec, status] = co_await done_channel->async_receive(
+        asio::as_tuple(asio::use_awaitable));
+
+    if (ec || error_in_sending || !status.ok()) {
+      gfs_chunkserver::PushAck response;
+      response.set_ok(false);
+      response.set_error_message(status.ok()
+                                     ? "error sending to other chunk server"
+                                     : status.error_message());
+      co_await rpc.finish(response, grpc::Status::OK);
+      co_return;
+    }
+
+    auto res = co_await asio::co_spawn(
+        thread_pool_,
+        [self = shared_from_this(), data_id, payload = std::move(buffer)]()
+            -> asio::awaitable<std::expected<void, StorageError>> {
+          co_return self->mutation_cache_->put(data_id, std::move(payload));
+        },
+        asio::use_awaitable);
+
+    if (!res) {
+      gfs_chunkserver::PushAck response;
+      response.set_ok(false);
+      response.set_error_message("error in inserting into mutation cache");
+      co_await rpc.finish(response, grpc::Status::OK);
+      co_return;
+    }
+
+    gfs_chunkserver::PushAck response;
+    response.set_ok(true);
+    co_await rpc.finish(response, grpc::Status::OK);
+    co_return;
+  }
+}
+
+auto Chunkserver::poll_push_data(gfs_chunkserver::DataSlice &data,
+                                 std::string &endpoint,
+                                 gfs_chunkserver::PushHeader &header,
+                                 ClientStreamingPushDataRPC &rpc)
+    -> asio::awaitable<std::expected<void, gfs_chunkserver::MutationStatus>> {
+  rpc.context().AddMetadata("x-gfs-push-header-bin",
+                            header.SerializeAsString());
+  if (co_await rpc.write(data)) {
+    co_return std::expected<void, gfs_chunkserver::MutationStatus>{};
+  }
+  co_return std::unexpected(gfs_chunkserver::MutationStatus::IO_ERROR);
+}
 } // namespace gfs

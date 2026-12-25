@@ -100,6 +100,26 @@ target_link_libraries(control_loop_test
     absl::crc32c
 )
 
+add_executable(push_data_test
+    push_data_test.cpp
+    ${CMAKE_SOURCE_DIR}/chunkserver/chunkserver.cpp
+)
+
+target_include_directories(push_data_test
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/chunkserver
+)
+
+target_link_libraries(push_data_test
+    PRIVATE
+    proto_lib
+    asio-grpc::asio-grpc
+    Boost::asio
+    GTest::gtest
+    GTest::gtest_main
+    absl::crc32c
+)
+
 include(GoogleTest)
 gtest_discover_tests(greeter_test)
 gtest_discover_tests(chunk_store_test)
@@ -107,3 +127,4 @@ gtest_discover_tests(namespace_test)
 gtest_discover_tests(master_oplog_test)
 gtest_discover_tests(master_state_test)
 gtest_discover_tests(control_loop_test)
+gtest_discover_tests(push_data_test)

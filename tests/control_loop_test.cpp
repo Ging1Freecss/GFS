@@ -100,6 +100,21 @@ TEST_F(ControlLoopTest, LeasesVersionBumpsAndStaleReplicaGC) {
 
   std::vector<Node> nodes;
   nodes.reserve(3);
+  struct ClusterGuard {
+    std::shared_ptr<MasterServer> &master;
+    std::vector<Node> &nodes;
+    ~ClusterGuard() {
+      for (auto &n : nodes) {
+        if (n.server) {
+          n.server->stop();
+        }
+      }
+      if (master) {
+        master->stop();
+      }
+    }
+  } guard{master_server, nodes};
+
   for (int i = 0; i < 3; ++i) {
     Node n;
     n.id = "cs" + std::to_string(i + 1);
@@ -118,7 +133,8 @@ TEST_F(ControlLoopTest, LeasesVersionBumpsAndStaleReplicaGC) {
   auto master_stub = gfs_master::MasterService::NewStub(
       grpc::CreateChannel(master_ep, grpc::InsecureChannelCredentials()));
 
-  // 1. Create file & acquire first lease -> all 3 Chunkservers persist v = 1.
+  // 1. Create parent directory + file & acquire first lease -> all 3 persist v = 1.
+  ASSERT_TRUE(master_state->Mkdir("/data").has_value());
   {
     grpc::ClientContext ctx;
     gfs_master::CreateFileRequest req;
