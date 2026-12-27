@@ -71,6 +71,9 @@ message CommitWriteRequest {
   // client chosen bytes offset within the chunk
   uint64 offset = 4;
   uint64 length = 5;
+
+  // secondary replica endpoints from Master's GetWriteLeaseReply
+  repeated string secondary_endpoints = 6;
 }
 
 message CommitWriteReply {
@@ -92,6 +95,9 @@ message CommitRecordAppendRequest {
     length must be <= (CHUNK_SIZE/4) (16mb for 64mb) to bound padding waste
   */
   uint64 length = 4; // no offset: Primary picks it
+
+  // secondary replica endpoints from Master's GetWriteLeaseReply
+  repeated string secondary_endpoints = 5;
 }
 
 message CommitRecordAppendReply {

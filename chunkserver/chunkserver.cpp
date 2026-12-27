@@ -18,12 +18,10 @@
 #include <boost/asio/deferred.hpp>
 #include <boost/asio/detached.hpp>
 #include <boost/asio/dispatch.hpp>
-#include <boost/asio/experimental/awaitable_operators.hpp>
-#include <boost/asio/experimental/channel_error.hpp>
-#include <boost/asio/experimental/concurrent_channel.hpp>
-#include <boost/asio/experimental/parallel_group.hpp>
+
 #include <boost/asio/redirect_error.hpp>
 #include <boost/asio/strand.hpp>
+#include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/system/detail/error_code.hpp>
 #include <chrono>
@@ -40,6 +38,7 @@
 #include <string>
 #include <system_error>
 #include <unordered_set>
+#include <variant>
 #include <vector>
 
 namespace gfs {
@@ -122,6 +121,24 @@ void Chunkserver::register_handlers() {
       *data_grpc_context_, chunkserver_service_,
       [self = shared_from_this()](PushDataRPC &rpc) -> asio::awaitable<void> {
         co_await self->handle_client_streaming_push_data(rpc);
+      },
+      helper::RethrowFirstArg{});
+
+  agrpc::register_awaitable_rpc_handler<CommitWriteRPC>(
+      *control_grpc_context_, chunkserver_service_,
+      [self = shared_from_this()](CommitWriteRPC &rpc,
+                                  gfs_chunkserver::CommitWriteRequest &request)
+          -> asio::awaitable<void> {
+        co_await self->handle_commit_write(rpc, request);
+      },
+      helper::RethrowFirstArg{});
+
+  agrpc::register_awaitable_rpc_handler<ApplyMutationRPC>(
+      *control_grpc_context_, chunkserver_service_,
+      [self = shared_from_this()](
+          ApplyMutationRPC &rpc, gfs_chunkserver::ApplyMutationRequest &request)
+          -> asio::awaitable<void> {
+        co_await self->handle_apply_mutation(rpc, request);
       },
       helper::RethrowFirstArg{});
 }
@@ -319,14 +336,27 @@ auto Chunkserver::start_heart_beats() -> asio::awaitable<void> {
   }
 }
 
-auto Chunkserver::get_or_create_stub(const std::string &endpoint)
+auto Chunkserver::get_or_create_data_stub(const std::string &endpoint)
     -> gfs_chunkserver::ChunkserverService::Stub * {
-  auto it = stub_cache_.find(endpoint);
-  if (it == stub_cache_.end()) {
+  auto it = data_stub_cache_.find(endpoint);
+  if (it == data_stub_cache_.end()) {
     auto channel =
         grpc::CreateChannel(endpoint, grpc::InsecureChannelCredentials());
     auto stub = gfs_chunkserver::ChunkserverService::NewStub(channel);
-    auto [inserted, _] = stub_cache_.emplace(endpoint, std::move(stub));
+    auto [inserted, _] = data_stub_cache_.emplace(endpoint, std::move(stub));
+    return inserted->second.get();
+  }
+  return it->second.get();
+}
+
+auto Chunkserver::get_or_create_control_stub(const std::string &endpoint)
+    -> gfs_chunkserver::ChunkserverService::Stub * {
+  auto it = control_stub_cache_.find(endpoint);
+  if (it == control_stub_cache_.end()) {
+    auto channel =
+        grpc::CreateChannel(endpoint, grpc::InsecureChannelCredentials());
+    auto stub = gfs_chunkserver::ChunkserverService::NewStub(channel);
+    auto [inserted, _] = control_stub_cache_.emplace(endpoint, std::move(stub));
     return inserted->second.get();
   }
   return it->second.get();
@@ -472,7 +502,7 @@ auto Chunkserver::handle_client_streaming_push_data(PushDataRPC &rpc)
                                          std::chrono::seconds(60));
 
           gfs_chunkserver::ChunkserverService::Stub *stub =
-              self->get_or_create_stub(next_hop);
+              self->get_or_create_data_stub(next_hop);
 
           gfs_chunkserver::PushAck response;
           bool start_ok = co_await out_rpc.start(*stub, response);
@@ -650,4 +680,174 @@ auto Chunkserver::poll_push_data(gfs_chunkserver::DataSlice &data,
   }
   co_return std::unexpected(gfs_chunkserver::MutationStatus::IO_ERROR);
 }
+
+auto Chunkserver::handle_commit_write(
+    CommitWriteRPC &rpc, gfs_chunkserver::CommitWriteRequest &request)
+    -> asio::awaitable<void> {
+
+  gfs_chunkserver::CommitWriteReply reply;
+
+  if (request.length() == 0 || request.offset() > config_.chunk_size_bytes_ ||
+      request.length() > config_.chunk_size_bytes_ - request.offset()) {
+    reply.set_status(gfs_chunkserver::MutationStatus::INVALID_ARGUMENT);
+    reply.set_error_message("write range out of chunk bounds");
+    co_await rpc.finish(reply, grpc::Status::OK);
+    co_return;
+  }
+
+  auto it = active_leases_.find(request.chunk_handle());
+  const auto now = std::chrono::steady_clock::now();
+
+  if (it == active_leases_.end() || now >= it->second.local_expiry) {
+    if (it != active_leases_.end()) {
+      active_leases_.erase(it);
+    }
+    gfs_chunkserver::CommitWriteReply reply;
+    reply.set_status(gfs_chunkserver::MutationStatus::NOT_LEASE_HOLDER);
+    reply.set_error_message("server does not hold an active lease for chunk");
+    co_await rpc.finish(reply, grpc::Status::OK);
+    co_return;
+  }
+
+  if (it->second.version != request.chunk_version()) {
+    gfs_chunkserver::CommitWriteReply reply;
+    reply.set_status(gfs_chunkserver::MutationStatus::STALE_VERSION);
+    reply.set_error_message("chunk version mismatch");
+    co_await rpc.finish(reply, grpc::Status::OK);
+    co_return;
+  }
+
+  // important to get mutation cache before modifying serial number
+  auto res_buf_ptr = mutation_cache_->get(request.data_id());
+
+  if (!res_buf_ptr) {
+    gfs_chunkserver::CommitWriteReply reply;
+    reply.set_status(gfs_chunkserver::MutationStatus::BUFFER_EXPIRED);
+    reply.set_error_message("no chunk found in mutation cache");
+    co_await rpc.finish(reply, grpc::Status::OK);
+    co_return;
+  }
+
+  std::shared_ptr<const MutationDataCache::Entry> buf_ptr = res_buf_ptr.value();
+
+  if (buf_ptr->data_.size() != request.length()) {
+    reply.set_status(gfs_chunkserver::MutationStatus::INVALID_ARGUMENT);
+    reply.set_error_message("request length does not match cached payload");
+    co_await rpc.finish(reply, grpc::Status::OK);
+    co_return;
+  }
+
+  auto &state_ptr = chunk_states_[request.chunk_handle()];
+  /*
+    we create PrimaryMutationstatus, when there is none,
+    also if chunk_states_ holds SecondaryStatus or Chunk version mismatch
+    note : despite chunk version mismatch we dont throw error as
+    we already check active lease, so we assume client has sent wrong chunk
+    version
+  */
+  if (!state_ptr ||
+      !std::holds_alternative<PrimaryMutationstatus>(*state_ptr) ||
+      std::get<PrimaryMutationstatus>(*state_ptr).chunk_version !=
+          request.chunk_version()) {
+    state_ptr = std::make_shared<ChunkMutationState>(
+        PrimaryMutationstatus{request.chunk_version()});
+  }
+
+  auto &primary = std::get<PrimaryMutationstatus>(*state_ptr);
+  const std::uint64_t serial_num = primary.next_serial++;
+
+  // very important to extend lease for the chunk
+  active_leases_[request.chunk_handle()].dirty_since_last_hb = true;
+
+  using ResultChannel = boost::asio::experimental::concurrent_channel<void(
+      boost::system::error_code, gfs_chunkserver::ApplyMutationReply)>;
+
+  std::uint64_t num_secondaries = request.secondary_endpoints_size();
+  std::uint64_t channel_size = num_secondaries + 1;
+  auto ex = co_await asio::this_coro::executor;
+  auto channel = std::make_shared<ResultChannel>(ex, channel_size);
+
+  for (std::uint64_t i = 0; i < num_secondaries; i++) {
+    asio::co_spawn(
+        ex,
+        [self = shared_from_this(), handle = request.chunk_handle(),
+         version = request.chunk_version(), offset = request.offset(),
+         length = request.length(), channel, serial_num,
+         data_id = request.data_id(),
+         endpoint = request.secondary_endpoints(
+             static_cast<int>(i))]() -> asio::awaitable<void> {
+          gfs_chunkserver::ApplyMutationRequest req;
+          req.set_data_id(data_id);
+          req.set_chunk_handle(handle);
+          req.set_chunk_version(version);
+          req.set_serial_number(serial_num);
+          req.set_op_type(gfs_chunkserver::MutationOpType::OP_WRITE);
+          req.set_length(length);
+          req.set_offset(offset);
+
+          gfs_chunkserver::ApplyMutationReply reply =
+              co_await self->poll_apply_mutation(req, endpoint);
+
+          co_await channel->async_send(boost::system::error_code{},
+                                       std::move(reply));
+        },
+        asio::detached);
+  }
+
+  asio::co_spawn(
+      store_strand_,
+      [self = shared_from_this(), handle = request.chunk_handle(),
+       version = request.chunk_version(), offset = request.offset(), channel,
+       buf_ptr]() -> asio::awaitable<void> {
+        auto res_write = self->chunk_store_.write_at(handle, version, offset,
+                                                     buf_ptr->data_);
+
+        if (!res_write) {
+          gfs_chunkserver::ApplyMutationReply reply;
+          reply.set_error_message(std::string{to_string(res_write.error())});
+          reply.set_status(to_mutation_status(res_write.error()));
+          co_await channel->async_send(boost::system::error_code{},
+                                       std::move(reply));
+          co_return;
+        }
+
+        gfs_chunkserver::ApplyMutationReply reply;
+
+        reply.set_status(gfs_chunkserver::MutationStatus::MUTATION_OK);
+        co_await channel->async_send(boost::system::error_code{},
+                                     std::move(reply));
+        co_return;
+      },
+      asio::detached);
+
+  // drain from channel to get final result
+  gfs_chunkserver::MutationStatus final_status =
+      gfs_chunkserver::MutationStatus::MUTATION_OK;
+  std::string final_error;
+
+  for (std::uint64_t i = 0; i < channel_size; i++) {
+    auto [ec, r] =
+        co_await channel->async_receive(asio::as_tuple(asio::use_awaitable));
+
+    if (final_status == gfs_chunkserver::MutationStatus::MUTATION_OK) {
+      if (ec) {
+        final_status = gfs_chunkserver::MutationStatus::REPLICA_FAILED;
+        final_error = "result channel error";
+      } else if (r.status() != gfs_chunkserver::MutationStatus::MUTATION_OK) {
+        final_status = r.status();
+        final_error = r.error_message();
+      }
+    }
+  }
+
+  reply.set_status(final_status);
+  if (!final_error.empty()) {
+    reply.set_error_message(std::move(final_error));
+  }
+  co_await rpc.finish(reply, grpc::Status::OK);
+}
+
+auto Chunkserver::handle_apply_mutation(
+    ApplyMutationRPC &rpc, gfs_chunkserver::ApplyMutationRequest &req)
+    -> asio::awaitable<void> {}
 } // namespace gfs

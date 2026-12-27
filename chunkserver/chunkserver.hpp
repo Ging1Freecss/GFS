@@ -12,6 +12,10 @@
 #include <agrpc/detail/forward.hpp>
 #include <atomic>
 #include <boost/asio/awaitable.hpp>
+#include <boost/asio/experimental/awaitable_operators.hpp>
+#include <boost/asio/experimental/channel_error.hpp>
+#include <boost/asio/experimental/concurrent_channel.hpp>
+#include <boost/asio/experimental/parallel_group.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/strand.hpp>
@@ -49,6 +53,12 @@ public:
   using ClientStreamingPushDataRPC = agrpc::ClientRPC<
       &gfs_chunkserver::ChunkserverService::Stub::PrepareAsyncPushData>;
 
+  using CommitWriteRPC = agrpc::ServerRPC<
+      &gfs_chunkserver::ChunkserverService::AsyncService::RequestCommitWrite>;
+  // rpc ApplyMutation(ApplyMutationRequest) returns (ApplyMutationReply);
+  using ApplyMutationRPC = agrpc::ServerRPC<
+      &gfs_chunkserver::ChunkserverService::AsyncService::RequestApplyMutation>;
+
 private:
   struct Passkey {
     explicit Passkey() = default;
@@ -70,7 +80,10 @@ private:
     bool dirty_since_last_hb{false}; // stays false in Step 4 so leases expire!
   };
 
-  auto get_or_create_stub(const std::string &endpoint)
+  auto get_or_create_data_stub(const std::string &endpoint)
+      -> gfs_chunkserver::ChunkserverService::Stub *;
+
+  auto get_or_create_control_stub(const std::string &endpoint)
       -> gfs_chunkserver::ChunkserverService::Stub *;
 
 public:
@@ -109,6 +122,19 @@ public:
 
   auto handle_client_streaming_push_data(PushDataRPC &rpc)
       -> asio::awaitable<void>;
+
+  auto handle_commit_write(CommitWriteRPC &rpc,
+                           gfs_chunkserver::CommitWriteRequest &request)
+      -> asio::awaitable<void>;
+
+  //      rpc ApplyMutation(ApplyMutationRequest) returns (ApplyMutationReply);
+  auto handle_apply_mutation(ApplyMutationRPC &rpc,
+                             gfs_chunkserver::ApplyMutationRequest &req)
+      -> asio::awaitable<void>;
+
+  auto poll_apply_mutation(gfs_chunkserver::ApplyMutationRequest &req,
+                           std::string endpoint)
+      -> asio::awaitable<gfs_chunkserver::ApplyMutationReply>;
 
   auto poll_push_data(gfs_chunkserver::DataSlice &data, std::string &endpoint,
                       gfs_chunkserver::PushHeader &header,
@@ -177,10 +203,52 @@ private:
   ChunkStore chunk_store_;
   std::unordered_map<std::uint64_t, ActiveLease> active_leases_;
 
-  // hash map to map {endpoint of chunkserver -> Stub}
+  // Separate stub caches per gRPC context so control and data threads never
+  // share an unsynchronized map.
   std::unordered_map<std::string,
                      std::unique_ptr<gfs_chunkserver::ChunkserverService::Stub>>
-      stub_cache_;
+      control_stub_cache_;
+  std::unordered_map<std::string,
+                     std::unique_ptr<gfs_chunkserver::ChunkserverService::Stub>>
+      data_stub_cache_;
+
+  // -------------- handle mutation related --------
+  struct PrimaryMutationstatus {
+    std::uint64_t chunk_version{};
+    std::uint64_t next_serial{1};
+
+    PrimaryMutationstatus(std::uint64_t c) : chunk_version(c) {}
+  };
+
+  using MutationDoneChannel = asio::experimental::concurrent_channel<void(
+      boost::system::error_code, gfs_chunkserver::MutationStatus)>;
+
+  struct PendingMutation {
+    gfs_chunkserver::MutationOpType op_type;
+    std::uint64_t chunk_version{};
+    std::uint64_t offer{0};
+    std::uint64_t lenght{0};
+
+    // ptr to buffer in lru, keeps it alive till drain
+    std::shared_ptr<const MutationDataCache::Entry> cached_data;
+
+    // channel to wake up waiting handle_apply_mutation RPC
+    std::shared_ptr<MutationDoneChannel> done_ch;
+  };
+  struct SecondaryMutationStatus {
+    std::uint64_t chunk_version{};
+    // next serial number to execute on disk
+    std::uint64_t expected_serial{1};
+
+    // {serial number, PendingMutation}
+    std::map<std::uint64_t, PendingMutation> pending;
+    SecondaryMutationStatus(std::uint64_t c) : chunk_version(c) {}
+  };
+
+  using ChunkMutationState =
+      std::variant<PrimaryMutationstatus, SecondaryMutationStatus>;
+  std::unordered_map<std::uint64_t, std::shared_ptr<ChunkMutationState>>
+      chunk_states_;
 };
 
 } // namespace gfs

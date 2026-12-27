@@ -16,7 +16,7 @@
 namespace gfs {
 class MutationDataCache
     : public std::enable_shared_from_this<MutationDataCache> {
-private:
+public:
   class Entry : public std::enable_shared_from_this<Entry> {
   private:
     static void cleanup(Entry *entry) {
@@ -50,6 +50,7 @@ private:
     }
   };
 
+private:
   std::list<std::shared_ptr<Entry>> lru_list_;
   using ListIter = std::list<std::shared_ptr<Entry>>::iterator;
   std::unordered_map<std::string, ListIter> index_;
