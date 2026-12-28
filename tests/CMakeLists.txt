@@ -82,6 +82,8 @@ add_executable(control_loop_test
     ${CMAKE_SOURCE_DIR}/Master/master_state_meta.cpp
     ${CMAKE_SOURCE_DIR}/Master/master_state_ops.cpp
     ${CMAKE_SOURCE_DIR}/chunkserver/chunkserver.cpp
+    ${CMAKE_SOURCE_DIR}/chunkserver/chunkserver_handlers.cpp
+    ${CMAKE_SOURCE_DIR}/chunkserver/chunkserver_client.cpp
 )
 
 target_include_directories(control_loop_test
@@ -103,6 +105,8 @@ target_link_libraries(control_loop_test
 add_executable(push_data_test
     push_data_test.cpp
     ${CMAKE_SOURCE_DIR}/chunkserver/chunkserver.cpp
+    ${CMAKE_SOURCE_DIR}/chunkserver/chunkserver_handlers.cpp
+    ${CMAKE_SOURCE_DIR}/chunkserver/chunkserver_client.cpp
 )
 
 target_include_directories(push_data_test
@@ -123,6 +127,8 @@ target_link_libraries(push_data_test
 add_executable(mutation_test
     mutation_test.cpp
     ${CMAKE_SOURCE_DIR}/chunkserver/chunkserver.cpp
+    ${CMAKE_SOURCE_DIR}/chunkserver/chunkserver_handlers.cpp
+    ${CMAKE_SOURCE_DIR}/chunkserver/chunkserver_client.cpp
 )
 
 target_include_directories(mutation_test
