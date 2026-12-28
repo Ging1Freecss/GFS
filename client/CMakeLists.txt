@@ -1,7 +1,7 @@
 add_executable(client
     main.cpp
-    client.cpp
-    client.hpp
+    gfs_client.cpp
+    gfs_client.hpp
 )
 
 target_link_libraries(client

@@ -1,27 +1,5 @@
 find_package(GTest CONFIG REQUIRED)
 
-add_executable(greeter_test
-    greeter_test.cpp
-    ${CMAKE_SOURCE_DIR}/server/server.cpp
-    ${CMAKE_SOURCE_DIR}/client/client.cpp
-)
-
-target_include_directories(greeter_test
-    PRIVATE
-    ${CMAKE_SOURCE_DIR}/server
-    ${CMAKE_SOURCE_DIR}/client
-)
-
-target_link_libraries(greeter_test
-    PRIVATE
-    proto_lib
-    asio-grpc::asio-grpc
-    Boost::asio
-    GTest::gtest
-    GTest::gtest_main
-    absl::crc32c
-)
-
 add_executable(chunk_store_test
     chunk_store_test.cpp
 )
@@ -147,7 +125,6 @@ target_link_libraries(mutation_test
 )
 
 include(GoogleTest)
-gtest_discover_tests(greeter_test)
 gtest_discover_tests(chunk_store_test)
 gtest_discover_tests(namespace_test)
 gtest_discover_tests(master_oplog_test)

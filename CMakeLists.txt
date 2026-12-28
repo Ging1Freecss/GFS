@@ -14,7 +14,6 @@ find_package(absl CONFIG REQUIRED)
 include_directories(${CMAKE_SOURCE_DIR}/include)
 
 add_subdirectory(proto)
-add_subdirectory(server)
 add_subdirectory(client)
 
 enable_testing()

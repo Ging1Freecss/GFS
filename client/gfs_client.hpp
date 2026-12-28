@@ -1,0 +1,161 @@
+#pragma once
+
+#include "common/gfs_config.hpp"
+#include "gfs_chunkserver.grpc.pb.h"
+#include "gfs_master.grpc.pb.h"
+
+#include <agrpc/grpc_context.hpp>
+#include <boost/asio/awaitable.hpp>
+#include <boost/asio/executor_work_guard.hpp>
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/thread_pool.hpp>
+
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace gfs {
+
+namespace asio = boost::asio;
+
+struct ChunkCacheKey {
+  std::string path;
+  std::uint64_t chunk_index{0};
+
+  auto operator==(const ChunkCacheKey &) const -> bool = default;
+};
+
+struct ChunkCacheKeyHash {
+  auto operator()(const ChunkCacheKey &k) const noexcept -> std::size_t {
+    const std::size_t h1 = std::hash<std::string>{}(k.path);
+    const std::size_t h2 = std::hash<std::uint64_t>{}(k.chunk_index);
+    return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+  }
+};
+
+struct LeaseEntry {
+  std::uint64_t chunk_handle{0};
+  std::uint64_t chunk_version{0};
+  std::string primary_endpoint;
+  std::vector<std::string> secondary_endpoints;
+  std::chrono::steady_clock::time_point local_expiry{};
+};
+
+struct ChunkLocationEntry {
+  std::uint64_t chunk_handle{0};
+  std::uint64_t chunk_version{0};
+  std::vector<std::string> replica_endpoints;
+  std::chrono::steady_clock::time_point local_expiry{};
+};
+
+struct ClientOptions {
+  std::uint32_t read_prefetch_count{4};
+  std::chrono::milliseconds read_cache_ttl{std::chrono::seconds(30)};
+  int max_tier1_retries{3};
+  int max_tier2_retries{5};
+  std::chrono::milliseconds tier1_backoff{std::chrono::milliseconds(20)};
+  std::chrono::milliseconds tier2_backoff{std::chrono::milliseconds(100)};
+};
+
+struct ClientError {
+  std::string message;
+};
+
+class GfsClient {
+public:
+  explicit GfsClient(std::string master_endpoint,
+                     GfsConfig config = GfsConfig{},
+                     ClientOptions options = ClientOptions{},
+                     std::size_t num_threads = 4, std::string endpoint = {},
+                     std::string rack_id = {});
+  ~GfsClient();
+
+  GfsClient(const GfsClient &) = delete;
+  GfsClient &operator=(const GfsClient &) = delete;
+
+  void stop();
+
+  // Stub & ID helpers
+  [[nodiscard]] auto get_or_create_chunkserver_stub(const std::string &endpoint)
+      -> gfs_chunkserver::ChunkserverService::Stub *;
+  [[nodiscard]] auto make_unique_data_id() -> std::string;
+
+  // Lease & Read location caches
+  [[nodiscard]] auto get_cached_lease(const std::string &path,
+                                      std::uint64_t chunk_index)
+      -> std::optional<LeaseEntry>;
+  void put_cached_lease(const std::string &path, std::uint64_t chunk_index,
+                        const gfs_master::GetWriteLeaseReply &reply);
+  void invalidate_lease(const std::string &path, std::uint64_t chunk_index);
+
+  [[nodiscard]] auto get_cached_read_location(const std::string &path,
+                                              std::uint64_t chunk_index)
+      -> std::optional<ChunkLocationEntry>;
+  void put_cached_read_location(const std::string &path,
+                                const gfs_master::ChunkLocation &loc);
+  void invalidate_read_location(const std::string &path,
+                                std::uint64_t chunk_index);
+
+  [[nodiscard]] auto grpc_context() noexcept -> agrpc::GrpcContext & {
+    return *grpc_context_;
+  }
+  [[nodiscard]] auto io_context() noexcept -> asio::io_context & {
+    return io_context_;
+  }
+  [[nodiscard]] auto thread_pool() noexcept -> asio::thread_pool & {
+    return thread_pool_;
+  }
+  [[nodiscard]] auto client_id() const noexcept -> const std::string & {
+    return client_id_;
+  }
+  [[nodiscard]] auto config() const noexcept -> const GfsConfig & {
+    return config_;
+  }
+
+private:
+  static auto generate_client_id() -> std::string;
+
+  std::string master_endpoint_;
+  GfsConfig config_;
+  ClientOptions options_;
+  std::string endpoint_; // optional: client host:port for closest-first sorting
+  std::string rack_id_;  // optional: client rack for closest-first sorting
+  std::atomic<bool> stopped_{false};
+
+  std::string client_id_;
+  std::atomic<std::uint64_t> data_id_seq_{1};
+
+  std::unique_ptr<gfs_master::MasterService::Stub> master_stub_;
+
+  std::mutex stubs_mutex_;
+  std::unordered_map<std::string,
+                     std::unique_ptr<gfs_chunkserver::ChunkserverService::Stub>>
+      chunkserver_stubs_;
+
+  std::mutex lease_cache_mutex_;
+  std::unordered_map<ChunkCacheKey, LeaseEntry, ChunkCacheKeyHash> lease_cache_;
+
+  std::mutex read_cache_mutex_;
+  std::unordered_map<ChunkCacheKey, ChunkLocationEntry, ChunkCacheKeyHash>
+      read_cache_;
+
+  // Async gRPC + io_context event loop
+  asio::io_context io_context_;
+  std::unique_ptr<agrpc::GrpcContext> grpc_context_;
+  asio::executor_work_guard<asio::io_context::executor_type> work_guard_;
+  std::jthread io_thread_;
+
+  // Worker thread pool for CPU/heavy work offloaded from io_context_
+  asio::thread_pool thread_pool_;
+};
+
+} // namespace gfs
