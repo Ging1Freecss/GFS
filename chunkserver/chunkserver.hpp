@@ -135,7 +135,8 @@ public:
                              gfs_chunkserver::ApplyMutationRequest &req)
       -> asio::awaitable<void>;
 
-  auto handle_read_chunk(ReadChunkRPC &rpc, gfs_chunkserver::ReadChunkRequest)
+  auto handle_read_chunk(ReadChunkRPC &rpc,
+                         gfs_chunkserver::ReadChunkRequest &request)
       -> asio::awaitable<void>;
 
   auto drain_pending_mutations(std::uint64_t chunk_handle,

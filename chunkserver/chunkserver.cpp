@@ -142,6 +142,15 @@ void Chunkserver::register_handlers() {
         co_await self->handle_apply_mutation(rpc, request);
       },
       helper::RethrowFirstArg{});
+
+  agrpc::register_awaitable_rpc_handler<ReadChunkRPC>(
+      *data_grpc_context_, chunkserver_service_,
+      [self = shared_from_this()](ReadChunkRPC &rpc,
+                                  gfs_chunkserver::ReadChunkRequest &request)
+          -> asio::awaitable<void> {
+        co_await self->handle_read_chunk(rpc, request);
+      },
+      helper::RethrowFirstArg{});
 }
 
 void Chunkserver::run() {
@@ -1125,5 +1134,75 @@ auto Chunkserver::poll_apply_mutation(
   }
 
   co_return reply;
+}
+
+/*
+  message ReadChunkRequest {
+  uint64 chunk_handle = 1;
+  uint64 chunk_version = 2; // verified against .meta to block stale reads
+  uint64 offset = 3;
+  uint64 length = 4;
+}
+
+message ReadChunkSlice {
+  bytes payload = 1; // up to 64 KB per slice
+}
+*/
+
+auto Chunkserver::handle_read_chunk(ReadChunkRPC &rpc,
+                                    gfs_chunkserver::ReadChunkRequest &request)
+    -> asio::awaitable<void> {
+  std::uint64_t chunk_version = request.chunk_version();
+  std::uint64_t offset = request.offset();
+  std::uint64_t length = request.length();
+  std::uint64_t chunk_handle = request.chunk_handle();
+
+  if (offset >= config_.chunk_size_bytes_) {
+    co_await rpc.finish(
+        grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "invalid argument"));
+    co_return;
+  }
+
+  if (length == 0) {
+    co_await rpc.finish(grpc::Status::OK);
+    co_return;
+  }
+
+  auto res_read = co_await asio::co_spawn(
+      store_strand_,
+      [self = shared_from_this(), chunk_handle, chunk_version, offset,
+       length]() -> asio::awaitable<std::expected<std::string, StorageError>> {
+        co_return self->chunk_store_.read_at(chunk_handle, chunk_version,
+                                             offset, length);
+      },
+      asio::use_awaitable);
+
+  if (!res_read) {
+    co_await rpc.finish(to_grpc_status(res_read.error()));
+    co_return;
+  }
+
+  std::string data = std::move(res_read.value());
+
+  std::uint64_t idx = 0;
+  std::uint64_t buffer_size = 64 * 1024; // 64kb slice
+  gfs_chunkserver::ReadChunkSlice slice;
+
+  while (idx < data.size()) {
+    std::uint64_t read_size = std::min(buffer_size, data.size() - idx);
+    slice.set_payload(data.data() + idx, read_size);
+    bool ok = co_await rpc.write(slice);
+
+    if (!ok) {
+      co_await rpc.finish(
+          grpc::Status(grpc::StatusCode::CANCELLED, "unable to send data"));
+      co_return;
+    }
+
+    idx += read_size;
+  }
+
+  co_await rpc.finish(grpc::Status::OK);
+  co_return;
 }
 } // namespace gfs
