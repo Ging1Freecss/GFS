@@ -18,6 +18,7 @@
 #include <boost/asio/deferred.hpp>
 #include <boost/asio/detached.hpp>
 #include <boost/asio/dispatch.hpp>
+#include <boost/asio/experimental/awaitable_operators.hpp>
 
 #include <boost/asio/redirect_error.hpp>
 #include <boost/asio/strand.hpp>
@@ -215,6 +216,48 @@ auto Chunkserver::handle_update_chunk_version(
         chunk_version, now + std::chrono::milliseconds{lease_ttl_ms}, false};
   } else {
     active_leases_.erase(chunk_handle);
+  }
+
+  // Reset per-chunk mutation state when the role or chunk_version changes.
+  // Failing and clearing pending waiters unblocks any old-version RPCs
+  // immediately.
+  auto fail_pending = [](ChunkMutationState &state) {
+    if (auto *sec = std::get_if<SecondaryMutationStatus>(&state);
+        sec != nullptr) {
+      for (auto &[_, pm] : sec->pending) {
+        pm.done_ch->try_send(boost::system::error_code{},
+                             gfs_chunkserver::MutationStatus::STALE_VERSION);
+        pm.done_ch->close();
+      }
+      sec->pending.clear();
+    }
+  };
+
+  auto &state_ptr = chunk_states_[chunk_handle];
+  if (!state_ptr) {
+    if (is_primary) {
+      state_ptr = std::make_shared<ChunkMutationState>(
+          PrimaryMutationstatus{chunk_version});
+    } else {
+      state_ptr = std::make_shared<ChunkMutationState>(
+          SecondaryMutationStatus{chunk_version});
+    }
+  } else if (is_primary) {
+    if (!std::holds_alternative<PrimaryMutationstatus>(*state_ptr) ||
+        std::get<PrimaryMutationstatus>(*state_ptr).chunk_version !=
+            chunk_version) {
+      fail_pending(*state_ptr);
+      state_ptr = std::make_shared<ChunkMutationState>(
+          PrimaryMutationstatus{chunk_version});
+    }
+  } else {
+    if (!std::holds_alternative<SecondaryMutationStatus>(*state_ptr) ||
+        std::get<SecondaryMutationStatus>(*state_ptr).chunk_version !=
+            chunk_version) {
+      fail_pending(*state_ptr);
+      state_ptr = std::make_shared<ChunkMutationState>(
+          SecondaryMutationStatus{chunk_version});
+    }
   }
 
   gfs_chunkserver::UpdateChunkVersionReply reply;
@@ -847,7 +890,240 @@ auto Chunkserver::handle_commit_write(
   co_await rpc.finish(reply, grpc::Status::OK);
 }
 
+/*
+  message ApplyMutationRequest {
+  MutationOpType op_type = 1;
+  uint64 chunk_handle = 2;
+  uint64 chunk_version = 3;
+  uint64 serial_number = 4;
+  string data_id = 5; // empty for OP_PAD_TO_MAX
+  uint64 offset = 6;
+  uint64 length = 7;
+}
+*/
+/*
+  message ApplyMutationReply {
+  MutationStatus status = 1;
+  string error_message = 2;
+}
+*/
+auto Chunkserver::drain_pending_mutations(std::uint64_t chunk_handle,
+                                          std::uint64_t active_version)
+    -> asio::awaitable<void> {
+  while (true) {
+    auto state_it = chunk_states_.find(chunk_handle);
+    if (state_it == chunk_states_.end() ||
+        !std::holds_alternative<SecondaryMutationStatus>(*state_it->second)) {
+      co_return;
+    }
+
+    auto &secondary = std::get<SecondaryMutationStatus>(*state_it->second);
+    if (secondary.chunk_version != active_version) {
+      co_return;
+    }
+
+    auto pending_it = secondary.pending.find(secondary.expected_serial);
+    if (pending_it == secondary.pending.end()) {
+      secondary.is_draining = false;
+      co_return;
+    }
+
+    PendingMutation pm = std::move(pending_it->second);
+    secondary.pending.erase(pending_it);
+
+    auto write_res = co_await asio::co_spawn(
+        store_strand_,
+        [self = shared_from_this(), chunk_handle, version = pm.chunk_version,
+         offset = pm.offset, buf = pm.cached_data]()
+            -> asio::awaitable<std::expected<void, StorageError>> {
+          co_return self->chunk_store_.write_at(chunk_handle, version, offset,
+                                                buf->data_);
+        },
+        asio::use_awaitable);
+
+    // Re-lookup after co_await: UpdateChunkVersion may have replaced the state.
+    auto post_it = chunk_states_.find(chunk_handle);
+    if (post_it != chunk_states_.end() &&
+        std::holds_alternative<SecondaryMutationStatus>(*post_it->second)) {
+      auto &post_sec = std::get<SecondaryMutationStatus>(*post_it->second);
+      if (post_sec.chunk_version == active_version) {
+        post_sec.expected_serial++;
+      }
+    }
+
+    const auto status = write_res ? gfs_chunkserver::MutationStatus::MUTATION_OK
+                                  : to_mutation_status(write_res.error());
+    pm.done_ch->try_send(boost::system::error_code{}, status);
+    pm.done_ch->close();
+  }
+}
+
 auto Chunkserver::handle_apply_mutation(
     ApplyMutationRPC &rpc, gfs_chunkserver::ApplyMutationRequest &req)
-    -> asio::awaitable<void> {}
+    -> asio::awaitable<void> {
+  gfs_chunkserver::ApplyMutationReply reply;
+
+  if (req.op_type() != gfs_chunkserver::MutationOpType::OP_WRITE) {
+    reply.set_status(gfs_chunkserver::MutationStatus::INVALID_ARGUMENT);
+    reply.set_error_message("unsupported mutation op_type");
+    co_await rpc.finish(reply, grpc::Status::OK);
+    co_return;
+  }
+
+  if (req.length() == 0 || req.offset() > config_.chunk_size_bytes_ ||
+      req.length() > config_.chunk_size_bytes_ - req.offset()) {
+    reply.set_status(gfs_chunkserver::MutationStatus::INVALID_ARGUMENT);
+    reply.set_error_message("offset or length out of chunk bounds");
+    co_await rpc.finish(reply, grpc::Status::OK);
+    co_return;
+  }
+
+  const std::uint64_t handle = req.chunk_handle();
+  const std::uint64_t version = req.chunk_version();
+  const std::uint64_t serial = req.serial_number();
+
+  std::shared_ptr<ChunkMutationState> &chunk_state_ptr = chunk_states_[handle];
+  if (!chunk_state_ptr ||
+      !std::holds_alternative<SecondaryMutationStatus>(*chunk_state_ptr)) {
+    chunk_state_ptr =
+        std::make_shared<ChunkMutationState>(SecondaryMutationStatus{version});
+  } else if (std::get<SecondaryMutationStatus>(*chunk_state_ptr)
+                 .chunk_version != version) {
+    reply.set_status(gfs_chunkserver::MutationStatus::STALE_VERSION);
+    reply.set_error_message("chunk version does not match");
+    co_await rpc.finish(reply, grpc::Status::OK);
+    co_return;
+  }
+
+  // Keep a local handle in case UpdateChunkVersion replaces
+  // chunk_states_[handle] while we are suspended waiting on done_ch.
+  std::shared_ptr<ChunkMutationState> state_snapshot = chunk_state_ptr;
+  SecondaryMutationStatus &secondary =
+      std::get<SecondaryMutationStatus>(*state_snapshot);
+
+  // Duplicate checks MUST run before inserting into secondary.pending.
+  if (serial < secondary.expected_serial) {
+    reply.set_status(gfs_chunkserver::MutationStatus::MUTATION_OK);
+    co_await rpc.finish(reply, grpc::Status::OK);
+    co_return;
+  }
+
+  if ((serial == secondary.expected_serial && secondary.is_draining) ||
+      secondary.pending.contains(serial)) {
+    reply.set_status(gfs_chunkserver::MutationStatus::INVALID_ARGUMENT);
+    reply.set_error_message("duplicate serial number");
+    co_await rpc.finish(reply, grpc::Status::OK);
+    co_return;
+  }
+
+  auto res_buf_ptr = mutation_cache_->get(req.data_id());
+  if (!res_buf_ptr) {
+    reply.set_status(gfs_chunkserver::MutationStatus::BUFFER_EXPIRED);
+    reply.set_error_message("buffer has expired in mutation cache");
+    co_await rpc.finish(reply, grpc::Status::OK);
+    co_return;
+  }
+
+  std::shared_ptr<const MutationDataCache::Entry> buf_ptr = res_buf_ptr.value();
+  if (buf_ptr->data_.size() != req.length()) {
+    reply.set_status(gfs_chunkserver::MutationStatus::INVALID_ARGUMENT);
+    reply.set_error_message("cached payload length does not match request");
+    co_await rpc.finish(reply, grpc::Status::OK);
+    co_return;
+  }
+
+  auto ex = co_await asio::this_coro::executor;
+  auto done_ch = std::make_shared<MutationDoneChannel>(ex, 1);
+
+  secondary.pending.emplace(serial,
+                            PendingMutation{.op_type = req.op_type(),
+                                            .chunk_version = version,
+                                            .offset = req.offset(),
+                                            .length = req.length(),
+                                            .cached_data = std::move(buf_ptr),
+                                            .done_ch = done_ch});
+
+  if (!secondary.is_draining && serial == secondary.expected_serial) {
+    secondary.is_draining = true;
+    asio::co_spawn(
+        control_io_context_,
+        [self = shared_from_this(), handle,
+         version]() -> asio::awaitable<void> {
+          co_await self->drain_pending_mutations(handle, version);
+        },
+        asio::detached);
+  }
+
+  using namespace asio::experimental::awaitable_operators;
+  asio::steady_timer timer{ex};
+  timer.expires_after(std::chrono::seconds(5));
+
+  auto wait_result =
+      co_await (done_ch->async_receive(asio::as_tuple(asio::use_awaitable)) ||
+                timer.async_wait(asio::as_tuple(asio::use_awaitable)));
+
+  if (wait_result.index() == 0) {
+    auto [ec, status] = std::get<0>(wait_result);
+    if (ec) {
+      reply.set_status(gfs_chunkserver::MutationStatus::REPLICA_FAILED);
+      reply.set_error_message("mutation completion channel closed");
+    } else {
+      reply.set_status(status);
+      if (status != gfs_chunkserver::MutationStatus::MUTATION_OK) {
+        reply.set_error_message("failed to apply mutation");
+      }
+    }
+  } else {
+    // Timer fired: only erase if still queued (not already popped & writing).
+    auto &sec = std::get<SecondaryMutationStatus>(*state_snapshot);
+    if (auto it = sec.pending.find(serial); it != sec.pending.end()) {
+      sec.pending.erase(it);
+      reply.set_status(gfs_chunkserver::MutationStatus::REPLICA_FAILED);
+      reply.set_error_message("timed out waiting for prior serial number");
+    } else {
+      auto [ec, status] =
+          co_await done_ch->async_receive(asio::as_tuple(asio::use_awaitable));
+      if (ec) {
+        reply.set_status(gfs_chunkserver::MutationStatus::REPLICA_FAILED);
+        reply.set_error_message("mutation completion channel closed");
+      } else {
+        reply.set_status(status);
+        if (status != gfs_chunkserver::MutationStatus::MUTATION_OK) {
+          reply.set_error_message("failed to apply mutation");
+        }
+      }
+    }
+  }
+
+  co_await rpc.finish(reply, grpc::Status::OK);
+}
+
+auto Chunkserver::poll_apply_mutation(
+    gfs_chunkserver::ApplyMutationRequest &req, std::string endpoint)
+    -> asio::awaitable<gfs_chunkserver::ApplyMutationReply> {
+  using RPC = agrpc::ClientRPC<
+      &gfs_chunkserver::ChunkserverService::Stub::PrepareAsyncApplyMutation>;
+
+  gfs_chunkserver::ChunkserverService::Stub *stub =
+      get_or_create_control_stub(endpoint);
+
+  grpc::ClientContext client_context;
+  // Slightly longer than the Secondary's 5s pending-wait timer so the
+  // Secondary can reply with a structured REPLICA_FAILED before deadline.
+  client_context.set_deadline(std::chrono::system_clock::now() +
+                              std::chrono::seconds(6));
+
+  gfs_chunkserver::ApplyMutationReply reply;
+  grpc::Status status = co_await RPC::request(*control_grpc_context_, *stub,
+                                              client_context, req, reply);
+
+  if (!status.ok()) {
+    reply.set_status(gfs_chunkserver::MutationStatus::REPLICA_FAILED);
+    reply.set_error_message(status.error_message().empty()
+                                ? "ApplyMutation RPC failed"
+                                : status.error_message());
+  }
+
+  co_return reply;
+}
 } // namespace gfs

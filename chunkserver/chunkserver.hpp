@@ -59,6 +59,9 @@ public:
   using ApplyMutationRPC = agrpc::ServerRPC<
       &gfs_chunkserver::ChunkserverService::AsyncService::RequestApplyMutation>;
 
+  using ReadChunkRPC = agrpc::ServerRPC<
+      &gfs_chunkserver::ChunkserverService::AsyncService::RequestReadChunk>;
+
 private:
   struct Passkey {
     explicit Passkey() = default;
@@ -130,6 +133,13 @@ public:
   //      rpc ApplyMutation(ApplyMutationRequest) returns (ApplyMutationReply);
   auto handle_apply_mutation(ApplyMutationRPC &rpc,
                              gfs_chunkserver::ApplyMutationRequest &req)
+      -> asio::awaitable<void>;
+
+  auto handle_read_chunk(ReadChunkRPC &rpc, gfs_chunkserver::ReadChunkRequest)
+      -> asio::awaitable<void>;
+
+  auto drain_pending_mutations(std::uint64_t chunk_handle,
+                               std::uint64_t active_version)
       -> asio::awaitable<void>;
 
   auto poll_apply_mutation(gfs_chunkserver::ApplyMutationRequest &req,
@@ -226,8 +236,8 @@ private:
   struct PendingMutation {
     gfs_chunkserver::MutationOpType op_type;
     std::uint64_t chunk_version{};
-    std::uint64_t offer{0};
-    std::uint64_t lenght{0};
+    std::uint64_t offset{0};
+    std::uint64_t length{0};
 
     // ptr to buffer in lru, keeps it alive till drain
     std::shared_ptr<const MutationDataCache::Entry> cached_data;
@@ -240,6 +250,9 @@ private:
     // next serial number to execute on disk
     std::uint64_t expected_serial{1};
 
+    // draining is basically a 1-line guard against that duplicate-in-flight
+    // case
+    bool is_draining = false;
     // {serial number, PendingMutation}
     std::map<std::uint64_t, PendingMutation> pending;
     SecondaryMutationStatus(std::uint64_t c) : chunk_version(c) {}
