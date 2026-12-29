@@ -115,13 +115,21 @@ public:
   void invalidate_read_location(const std::string &path,
                                 std::uint64_t chunk_index);
 
+  auto write(const std::string &path, std::uint64_t file_offset,
+             std::string_view data) -> std::expected<void, ClientError>;
+
+  auto write_async(const std::string &path, std::uint64_t file_offset,
+                   std::string_view data)
+      -> asio::awaitable<std::expected<void, ClientError>>;
+
   auto write_single_chunk(const std::string &path, std::uint64_t chunk_index,
                           std::uint64_t chunk_offset, std::string_view slice)
       -> asio::awaitable<std::expected<void, ClientError>>;
 
   auto poll_push_data(std::string_view data, std::uint64_t offset,
                       std::string endpoint,
-                      std::vector<std::string> forward_chain)
+                      std::vector<std::string> forward_chain,
+                      std::string data_id)
       -> asio::awaitable<std::expected<gfs_chunkserver::PushAck, grpc::Status>>;
 
   auto poll_commit_write(gfs_chunkserver::CommitWriteRequest &req,
