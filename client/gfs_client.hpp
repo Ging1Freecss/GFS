@@ -2,7 +2,9 @@
 
 #include "common/gfs_config.hpp"
 #include "gfs_chunkserver.grpc.pb.h"
+#include "gfs_chunkserver.pb.h"
 #include "gfs_master.grpc.pb.h"
+#include "gfs_master.pb.h"
 
 #include <agrpc/grpc_context.hpp>
 #include <boost/asio/awaitable.hpp>
@@ -15,10 +17,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <grpcpp/support/status.h>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -89,6 +93,12 @@ public:
       -> gfs_chunkserver::ChunkserverService::Stub *;
   [[nodiscard]] auto make_unique_data_id() -> std::string;
 
+  // Topology-aware daisy-chain ordering (IP-based distance per GFS Sec 3.2)
+  [[nodiscard]] auto order_replicas_closest_first(
+      const std::string &primary,
+      const std::vector<std::string> &secondaries) const
+      -> std::vector<std::string>;
+
   // Lease & Read location caches
   [[nodiscard]] auto get_cached_lease(const std::string &path,
                                       std::uint64_t chunk_index)
@@ -104,6 +114,24 @@ public:
                                 const gfs_master::ChunkLocation &loc);
   void invalidate_read_location(const std::string &path,
                                 std::uint64_t chunk_index);
+
+  auto write_single_chunk(const std::string &path, std::uint64_t chunk_index,
+                          std::uint64_t chunk_offset, std::string_view slice)
+      -> asio::awaitable<std::expected<void, ClientError>>;
+
+  auto poll_push_data(std::string_view data, std::uint64_t offset,
+                      std::string endpoint,
+                      std::vector<std::string> forward_chain)
+      -> asio::awaitable<std::expected<gfs_chunkserver::PushAck, grpc::Status>>;
+
+  auto poll_commit_write(gfs_chunkserver::CommitWriteRequest &req,
+                         std::string primary_endpoint)
+      -> asio::awaitable<
+          std::expected<gfs_chunkserver::CommitWriteReply, grpc::Status>>;
+
+  auto poll_get_write_lease(gfs_master::GetWriteLeaseRequest &request)
+      -> asio::awaitable<
+          std::expected<gfs_master::GetWriteLeaseReply, grpc::Status>>;
 
   [[nodiscard]] auto grpc_context() noexcept -> agrpc::GrpcContext & {
     return *grpc_context_;

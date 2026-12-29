@@ -4,6 +4,8 @@
 #include "storage/error.hpp"
 #include "storage/mutation_data_cache.hpp"
 
+#include <agrpc/client_rpc.hpp>
+#include <agrpc/server_rpc.hpp>
 #include <boost/asio/as_tuple.hpp>
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/bind_cancellation_slot.hpp>
