@@ -73,7 +73,7 @@ protected:
   }
 
   void StartCluster(std::size_t num_chunkservers, const GfsConfig &cfg) {
-    master_state_ = MasterState::create(test_dir_ / "master_oplog", cfg);
+    master_state_ = std::make_shared<MasterState>(test_dir_ / "master", cfg);
     master_server_ =
         MasterServer::create("127.0.0.1:0", master_state_, /*num_threads=*/2,
                              /*register_signals=*/false, 200ms);
@@ -94,8 +94,14 @@ protected:
       nodes_.push_back(std::move(n));
     }
 
-    // Give chunkservers time to register with Master via initial heartbeat.
-    std::this_thread::sleep_for(300ms);
+    // Wait for chunkservers to register with Master via initial heartbeat.
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (master_state_->AliveServerCount() < num_chunkservers &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(20ms);
+    }
+    ASSERT_EQ(master_state_->AliveServerCount(), num_chunkservers);
+    ASSERT_TRUE(master_state_->Mkdir("/test").has_value());
   }
 
   auto DefaultConfig() const -> GfsConfig {
@@ -281,6 +287,70 @@ TEST_F(WriteReadEndToEndTest, LeaseRenewalKeepsSameChunkVersion) {
   auto final_lease = client.get_cached_lease("/test/lease", 0);
   ASSERT_TRUE(final_lease.has_value());
   EXPECT_EQ(final_lease->chunk_version, initial_version);
+}
+
+TEST_F(WriteReadEndToEndTest, FreshClientReadPrefetchesAndHandlesNonZeroOffset) {
+  const GfsConfig cfg = DefaultConfig();
+  StartCluster(3, cfg);
+
+  GfsClient writer{master_endpoint_, cfg};
+  ASSERT_TRUE(writer.create_file("/test/fresh", 3).has_value());
+
+  // 3.5 * CHUNK_SIZE = 896 KB across chunks 0, 1, 2, and half of 3.
+  const std::string payload = MakePattern(
+      cfg.chunk_size_bytes_ * 3 + cfg.chunk_size_bytes_ / 2, 77);
+  auto write_res = writer.write("/test/fresh", 0, payload);
+  ASSERT_TRUE(write_res.has_value()) << write_res.error().message;
+
+  // Brand-new client with completely empty read_cache_ and lease_cache_.
+  GfsClient reader{master_endpoint_, cfg};
+  const std::uint64_t read_offset = 100 * kb_1;
+  const std::uint64_t read_length = 700 * kb_1;
+  auto read_res = reader.read("/test/fresh", read_offset, read_length);
+  ASSERT_TRUE(read_res.has_value()) << read_res.error().message;
+  EXPECT_EQ(*read_res, payload.substr(read_offset, read_length));
+
+  // Verify read_cache_ was populated across all 4 chunks.
+  for (std::uint64_t idx = 0; idx < 4; ++idx) {
+    EXPECT_TRUE(reader.get_cached_read_location("/test/fresh", idx).has_value())
+        << "expected chunk " << idx << " in read_cache_";
+  }
+}
+
+TEST_F(WriteReadEndToEndTest, StaleReadCacheRefreshesAfterVersionBump) {
+  GfsConfig cfg = DefaultConfig();
+  cfg.lease_timeout_ = 1s;
+  cfg.heartbeat_interval_ = 150ms;
+  StartCluster(3, cfg);
+
+  GfsClient reader{master_endpoint_, cfg};
+  ASSERT_TRUE(reader.create_file("/test/stale_read", 3).has_value());
+
+  const std::string v1_data = MakePattern(64 * kb_1, 11);
+  ASSERT_TRUE(reader.write("/test/stale_read", 0, v1_data).has_value());
+  auto r1 = reader.read("/test/stale_read", 0, v1_data.size());
+  ASSERT_TRUE(r1.has_value()) << r1.error().message;
+  EXPECT_EQ(*r1, v1_data);
+
+  auto cached_v1 = reader.get_cached_read_location("/test/stale_read", 0);
+  ASSERT_TRUE(cached_v1.has_value());
+  const std::uint64_t old_version = cached_v1->chunk_version;
+
+  // Let the lease expire so the next write bumps chunk_version.
+  std::this_thread::sleep_for(1400ms);
+
+  GfsClient writer{master_endpoint_, cfg};
+  const std::string v2_data = MakePattern(64 * kb_1, 222);
+  ASSERT_TRUE(writer.write("/test/stale_read", 0, v2_data).has_value());
+
+  // Reader still holds stale v1 in read_cache_; must refresh and return v2.
+  auto r2 = reader.read("/test/stale_read", 0, v2_data.size());
+  ASSERT_TRUE(r2.has_value()) << r2.error().message;
+  EXPECT_EQ(*r2, v2_data);
+
+  auto cached_v2 = reader.get_cached_read_location("/test/stale_read", 0);
+  ASSERT_TRUE(cached_v2.has_value());
+  EXPECT_GT(cached_v2->chunk_version, old_version);
 }
 
 } // namespace
