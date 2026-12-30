@@ -21,6 +21,7 @@
 #include <chrono>
 #include <expected>
 #include <grpcpp/support/status.h>
+#include <iostream>
 #include <memory>
 #include <string>
 #include <variant>
@@ -108,6 +109,10 @@ auto Chunkserver::handle_update_chunk_version(
 
   gfs_chunkserver::UpdateChunkVersionReply reply;
   reply.set_status(gfs_chunkserver::MutationStatus::MUTATION_OK);
+  std::cout << "[Chunk " << server_id_ << "] UpdateChunkVersion handle="
+            << chunk_handle << " v=" << chunk_version
+            << " role=" << (is_primary ? "PRIMARY" : "SECONDARY")
+            << " create=" << (create_if_missing ? "true" : "false") << "\n";
   co_await rpc.finish(reply, grpc::Status::OK);
 }
 
@@ -197,6 +202,8 @@ auto Chunkserver::handle_client_streaming_push_data(PushDataRPC &rpc)
 
     gfs_chunkserver::PushAck response;
     response.set_ok(true);
+    std::cout << "[Chunk " << server_id_ << "] Step 3: PushData TAIL cached"
+              << " data_id=" << data_id << " bytes=" << total_bytes << "\n";
 
     co_await rpc.finish(response, grpc::Status::OK);
     co_return;
@@ -412,6 +419,9 @@ auto Chunkserver::handle_client_streaming_push_data(PushDataRPC &rpc)
 
     gfs_chunkserver::PushAck response;
     response.set_ok(true);
+    std::cout << "[Chunk " << server_id_ << "] Step 3: PushData FWD->cached"
+              << " data_id=" << data_id << " bytes=" << total_bytes
+              << " next=" << next_hop << "\n";
     co_await rpc.finish(response, grpc::Status::OK);
     co_return;
   }
@@ -494,6 +504,13 @@ auto Chunkserver::handle_commit_write(
 
   // very important to extend lease for the chunk
   active_leases_[request.chunk_handle()].dirty_since_last_hb = true;
+  std::cout << "[Chunk " << server_id_ << "] Step 4-5: CommitWrite handle="
+            << request.chunk_handle() << " v=" << request.chunk_version()
+            << " serial=" << serial_num << " off=" << request.offset()
+            << " len=" << request.length()
+            << " data_id=" << request.data_id()
+            << " -> local + " << request.secondary_endpoints_size()
+            << " secondaries\n";
 
   using ResultChannel = boost::asio::experimental::concurrent_channel<void(
       boost::system::error_code, gfs_chunkserver::ApplyMutationReply)>;
@@ -580,6 +597,11 @@ auto Chunkserver::handle_commit_write(
   if (!final_error.empty()) {
     reply.set_error_message(std::move(final_error));
   }
+  std::cout << "[Chunk " << server_id_ << "] Step 7: CommitWrite handle="
+            << request.chunk_handle() << " v=" << request.chunk_version()
+            << " serial=" << serial_num
+            << " -> FINAL=" << gfs_chunkserver::MutationStatus_Name(final_status)
+            << "\n";
   co_await rpc.finish(reply, grpc::Status::OK);
 }
 
@@ -629,6 +651,17 @@ auto Chunkserver::drain_pending_mutations(std::uint64_t chunk_handle,
 
     const auto status = write_res ? gfs_chunkserver::MutationStatus::MUTATION_OK
                                   : to_mutation_status(write_res.error());
+    std::cout << "[Chunk " << server_id_ << "] Step 6: Drain apply handle="
+              << chunk_handle << " v=" << pm.chunk_version
+              << " serial=" << (post_it != chunk_states_.end() &&
+                                        std::holds_alternative<SecondaryMutationStatus>(
+                                            *post_it->second)
+                                    ? std::get<SecondaryMutationStatus>(*post_it->second)
+                                              .expected_serial -
+                                          1
+                                    : 0)
+              << " off=" << pm.offset << " len=" << pm.length
+              << " -> " << gfs_chunkserver::MutationStatus_Name(status) << "\n";
     pm.done_ch->try_send(boost::system::error_code{}, status);
     pm.done_ch->close();
   }
@@ -718,6 +751,10 @@ auto Chunkserver::handle_apply_mutation(
                                             .length = req.length(),
                                             .cached_data = std::move(buf_ptr),
                                             .done_ch = done_ch});
+  std::cout << "[Chunk " << server_id_ << "] Step 5: ApplyMutation queued"
+            << " handle=" << handle << " v=" << version
+            << " serial=" << serial << " expected=" << secondary.expected_serial
+            << " pending_size=" << secondary.pending.size() << "\n";
 
   if (!secondary.is_draining && serial == secondary.expected_serial) {
     secondary.is_draining = true;
@@ -803,11 +840,19 @@ auto Chunkserver::handle_read_chunk(ReadChunkRPC &rpc,
       asio::use_awaitable);
 
   if (!res_read) {
+    std::cout << "[Chunk " << server_id_ << "] ReadChunk handle="
+              << chunk_handle << " v=" << chunk_version
+              << " off=" << offset << " len=" << length
+              << " -> ERROR=" << to_string(res_read.error()) << "\n";
     co_await rpc.finish(to_grpc_status(res_read.error()));
     co_return;
   }
 
   std::string data = std::move(res_read.value());
+  std::cout << "[Chunk " << server_id_ << "] ReadChunk handle="
+            << chunk_handle << " v=" << chunk_version
+            << " off=" << offset << " req_len=" << length
+            << " -> streaming " << data.size() << " bytes (OK)\n";
 
   std::uint64_t idx = 0;
   std::uint64_t buffer_size = 64 * 1024; // 64kb slice

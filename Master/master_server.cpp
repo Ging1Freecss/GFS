@@ -21,6 +21,7 @@
 #include <grpcpp/create_channel.h>
 #include <grpcpp/security/credentials.h>
 #include <grpcpp/server_builder.h>
+#include <iostream>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -184,6 +185,8 @@ auto MasterServer::handle_create_file(CreateFileRPC &rpc,
   }
 
   reply.set_status(gfs_master::MasterStatus::MASTER_OK);
+  std::cout << "[Master] CreateFile path=" << request.path()
+            << " rf=" << request.replication_factor() << " -> MASTER_OK\n";
   co_await rpc.finish(reply, grpc::Status::OK);
 }
 
@@ -191,6 +194,10 @@ auto MasterServer::handle_get_file_chunks(
     GetFileChunksRPC &rpc, gfs_master::GetFileChunksRequest &request)
     -> asio::awaitable<void> {
   auto reply = state_->GetFileChunks(request);
+  std::cout << "[Master] GetFileChunks path=" << request.path()
+            << " start=" << request.start_chunk_index()
+            << " count=" << request.count()
+            << " -> returned " << reply.chunks_size() << " chunk(s)\n";
   co_await rpc.finish(reply, grpc::Status::OK);
 }
 
@@ -350,9 +357,24 @@ auto MasterServer::handle_get_write_lease(
 
     // Lease is active and already synced to replicas.
     if (!result.needs_version_sync) {
+      std::cout << "[Master] GetWriteLease path=" << request.path()
+                << " chunk_idx=" << request.chunk_index()
+                << " -> handle=" << handle
+                << " v=" << result.reply.chunk_version()
+                << " primary=" << result.reply.primary_endpoint()
+                << " (reusing active lease)\n";
       co_await rpc.finish(result.reply, grpc::Status::OK);
       co_return;
     }
+
+    std::cout << "[Master] Step 1-2: GetWriteLease path=" << request.path()
+              << " chunk_idx=" << request.chunk_index()
+              << " -> handle=" << handle
+              << " v=" << result.reply.chunk_version()
+              << " primary=" << result.reply.primary_endpoint()
+              << " secondaries=" << result.reply.secondary_endpoint_size()
+              << " new_chunk=" << (result.chunk_newly_allocated ? "true" : "false")
+              << " -> syncing version to replicas\n";
 
     // RAII guard ensures handle is erased and all waiters are woken on exit.
     struct SyncGuard {
@@ -410,6 +432,10 @@ auto MasterServer::handle_get_write_lease(
     for (const std::string &ep : sync->healthy_secondaries) {
       result.reply.add_secondary_endpoint(ep);
     }
+    std::cout << "[Master] GetWriteLease synced handle=" << handle
+              << " v=" << result.reply.chunk_version()
+              << " healthy_secondaries=" << sync->healthy_secondaries.size()
+              << " failed=" << sync->failed_secondaries.size() << "\n";
     co_await rpc.finish(result.reply, grpc::Status::OK);
     co_return;
   }
