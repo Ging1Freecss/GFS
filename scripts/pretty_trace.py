@@ -115,27 +115,12 @@ def main() -> int:
     for line in lines:
         line = line.rstrip("\n")
 
-        if line.startswith("[ RUN      ]"):
-            test_name = line.split("]", 1)[1].strip()
-            event_count = 0
-            current_phase = None
-            print(f"\n{c('▶ TEST:', '1')} {c(test_name, '37;1')}")
-            continue
-
-        if line.startswith("[       OK ]"):
-            timing = line.split("(", 1)[1].rstrip(")") if "(" in line else ""
-            print(bar)
-            print(f"  {c('✔ PASSED', '32;1')} ({timing}) — {event_count} events")
-            continue
-
-        if line.startswith("[  FAILED  ]") and "(" in line:
-            timing = line.split("(", 1)[1].rstrip(")")
-            print(bar)
-            print(f"  {c('✖ FAILED', '31;1')} ({timing}) — {event_count} events")
-            continue
-
-        if line.startswith("[  PASSED  ]") or line.startswith("[  FAILED  ]"):
-            print(f"\n{c(line, '32;1' if 'PASSED' in line else '31;1')}")
+        if (
+            line.startswith("[ RUN      ]")
+            or line.startswith("[       OK ]")
+            or line.startswith("[  PASSED  ]")
+            or line.startswith("[  FAILED  ]")
+        ):
             continue
 
         for m in EVENT_RE.finditer(line):
