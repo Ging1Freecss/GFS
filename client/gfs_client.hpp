@@ -115,12 +115,26 @@ public:
   void invalidate_read_location(const std::string &path,
                                 std::uint64_t chunk_index);
 
+  auto create_file(const std::string &path, std::int64_t replication_factor = 0)
+      -> std::expected<void, ClientError>;
+
+  auto create_file_async(const std::string &path,
+                         std::int64_t replication_factor = 0)
+      -> asio::awaitable<std::expected<void, ClientError>>;
+
   auto write(const std::string &path, std::uint64_t file_offset,
              std::string_view data) -> std::expected<void, ClientError>;
 
   auto write_async(const std::string &path, std::uint64_t file_offset,
                    std::string_view data)
       -> asio::awaitable<std::expected<void, ClientError>>;
+
+  auto read(const std::string &path, std::uint64_t file_offset,
+            std::uint64_t length) -> std::expected<std::string, ClientError>;
+
+  auto read_async(const std::string &path, std::uint64_t file_offset,
+                  std::uint64_t length)
+      -> asio::awaitable<std::expected<std::string, ClientError>>;
 
   auto write_single_chunk(const std::string &path, std::uint64_t chunk_index,
                           std::uint64_t chunk_offset, std::string_view slice)
@@ -140,6 +154,19 @@ public:
   auto poll_get_write_lease(gfs_master::GetWriteLeaseRequest &request)
       -> asio::awaitable<
           std::expected<gfs_master::GetWriteLeaseReply, grpc::Status>>;
+
+  auto poll_get_file_chunks(gfs_master::GetFileChunksRequest &request)
+      -> asio::awaitable<
+          std::expected<gfs_master::GetFileChunksReply, grpc::Status>>;
+
+  auto poll_read_chunk(const std::string &endpoint,
+                       gfs_chunkserver::ReadChunkRequest &request)
+      -> asio::awaitable<std::expected<std::string, grpc::Status>>;
+
+  auto read_single_chunk(const std::string &path, std::uint64_t chunk_idx,
+                         std::uint64_t chunk_offset,
+                         std::uint64_t bytes_to_read)
+      -> asio::awaitable<std::expected<std::string, ClientError>>;
 
   [[nodiscard]] auto grpc_context() noexcept -> agrpc::GrpcContext & {
     return *grpc_context_;
