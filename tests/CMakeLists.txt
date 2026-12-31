@@ -155,6 +155,37 @@ target_link_libraries(write_read_test
     absl::crc32c
 )
 
+add_executable(record_append_test
+    record_append_test.cpp
+    ${CMAKE_SOURCE_DIR}/Master/master_server.cpp
+    ${CMAKE_SOURCE_DIR}/Master/master_state_meta.cpp
+    ${CMAKE_SOURCE_DIR}/Master/master_state_ops.cpp
+    ${CMAKE_SOURCE_DIR}/chunkserver/chunkserver.cpp
+    ${CMAKE_SOURCE_DIR}/chunkserver/chunkserver_handlers.cpp
+    ${CMAKE_SOURCE_DIR}/chunkserver/chunkserver_client.cpp
+    ${CMAKE_SOURCE_DIR}/client/gfs_client.cpp
+    ${CMAKE_SOURCE_DIR}/client/gfs_client_write.cpp
+    ${CMAKE_SOURCE_DIR}/client/gfs_client_append.cpp
+    ${CMAKE_SOURCE_DIR}/client/gfs_client_read.cpp
+)
+
+target_include_directories(record_append_test
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/Master
+    ${CMAKE_SOURCE_DIR}/chunkserver
+    ${CMAKE_SOURCE_DIR}/client
+)
+
+target_link_libraries(record_append_test
+    PRIVATE
+    proto_lib
+    asio-grpc::asio-grpc
+    Boost::asio
+    GTest::gtest
+    GTest::gtest_main
+    absl::crc32c
+)
+
 include(GoogleTest)
 gtest_discover_tests(chunk_store_test)
 gtest_discover_tests(namespace_test)
@@ -164,3 +195,4 @@ gtest_discover_tests(control_loop_test)
 gtest_discover_tests(push_data_test)
 gtest_discover_tests(mutation_test)
 gtest_discover_tests(write_read_test)
+gtest_discover_tests(record_append_test)

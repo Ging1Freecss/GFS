@@ -21,10 +21,12 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace gfs {
@@ -72,6 +74,13 @@ struct ClientOptions {
 
 struct ClientError {
   std::string message;
+};
+
+struct FramedRecord {
+  std::uint64_t writer_id{0};
+  std::uint64_t seq{0};
+  std::uint64_t file_offset{0};
+  std::string payload;
 };
 
 class GfsClient {
@@ -141,6 +150,34 @@ public:
 
   auto append_async(const std::string &path, std::string_view record)
       -> asio::awaitable<std::expected<std::uint64_t, ClientError>>;
+
+  // Layer 2 self-identifying record framing:
+  // [magic:u32][writer_id:u64][seq:u64][payload_len:u32][payload][crc32c:u32]
+  static constexpr std::uint32_t kRecordMagic = 0x52454331u; // "REC1"
+  static constexpr std::size_t kRecordHeaderSize = 24u;
+  static constexpr std::size_t kRecordFooterSize = 4u;
+
+  [[nodiscard]] static auto encode_record(std::uint64_t writer_id,
+                                          std::uint64_t seq,
+                                          std::string_view payload)
+      -> std::string;
+
+  [[nodiscard]] static auto
+  scan_records(std::string_view chunk_data, std::uint64_t base_file_offset,
+               std::set<std::pair<std::uint64_t, std::uint64_t>> &seen)
+      -> std::vector<FramedRecord>;
+
+  auto append_record(const std::string &path, std::string_view payload)
+      -> std::expected<std::uint64_t, ClientError>;
+
+  auto append_record_async(const std::string &path, std::string_view payload)
+      -> asio::awaitable<std::expected<std::uint64_t, ClientError>>;
+
+  auto read_records(const std::string &path)
+      -> std::expected<std::vector<FramedRecord>, ClientError>;
+
+  auto read_records_async(const std::string &path)
+      -> asio::awaitable<std::expected<std::vector<FramedRecord>, ClientError>>;
 
   auto get_append_chunk_hint(const std::string &path) -> std::uint64_t;
   void update_append_chunk_hint(const std::string &path,
@@ -212,6 +249,7 @@ private:
 
   std::string client_id_;
   std::atomic<std::uint64_t> data_id_seq_{1};
+  std::atomic<std::uint64_t> record_seq_{1};
 
   std::unique_ptr<gfs_master::MasterService::Stub> master_stub_;
 

@@ -12,6 +12,7 @@ target_link_libraries(client
     proto_lib
     asio-grpc::asio-grpc
     Boost::asio
+    absl::crc32c
 )
 
 add_executable(gfs_trace_demo

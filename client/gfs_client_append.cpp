@@ -1,5 +1,7 @@
 #include "gfs_client.hpp"
+#include "common/endian_helper.hpp"
 
+#include <absl/crc/crc32c.h>
 #include <agrpc/client_rpc.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
@@ -9,16 +11,44 @@
 
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <expected>
+#include <functional>
 #include <future>
 #include <iostream>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace gfs {
+
+namespace {
+void append_u32_le(std::string &out, std::uint32_t val) {
+  const std::uint32_t le = to_little_endian_32(val);
+  out.append(reinterpret_cast<const char *>(&le), sizeof(le));
+}
+
+void append_u64_le(std::string &out, std::uint64_t val) {
+  const std::uint64_t le = to_little_endian_64(val);
+  out.append(reinterpret_cast<const char *>(&le), sizeof(le));
+}
+
+auto read_u32_le(const char *ptr) -> std::uint32_t {
+  std::uint32_t le = 0;
+  std::memcpy(&le, ptr, sizeof(le));
+  return from_little_endian_32(le);
+}
+
+auto read_u64_le(const char *ptr) -> std::uint64_t {
+  std::uint64_t le = 0;
+  std::memcpy(&le, ptr, sizeof(le));
+  return from_little_endian_64(le);
+}
+} // namespace
 
 auto GfsClient::get_append_chunk_hint(const std::string &path)
     -> std::uint64_t {
@@ -284,6 +314,168 @@ auto GfsClient::append(const std::string &path, std::string_view record)
       io_context_,
       [this, &path, record, &prom]() -> asio::awaitable<void> {
         prom.set_value(co_await append_async(path, record));
+      },
+      asio::detached);
+  return fut.get();
+}
+
+auto GfsClient::encode_record(std::uint64_t writer_id, std::uint64_t seq,
+                              std::string_view payload) -> std::string {
+  std::string out;
+  out.reserve(kRecordHeaderSize + payload.size() + kRecordFooterSize);
+  append_u32_le(out, kRecordMagic);
+  append_u64_le(out, writer_id);
+  append_u64_le(out, seq);
+  append_u32_le(out, static_cast<std::uint32_t>(payload.size()));
+  out.append(payload);
+  const auto crc = static_cast<std::uint32_t>(absl::ComputeCrc32c(out));
+  append_u32_le(out, crc);
+  return out;
+}
+
+auto GfsClient::scan_records(
+    std::string_view chunk_data, std::uint64_t base_file_offset,
+    std::set<std::pair<std::uint64_t, std::uint64_t>> &seen)
+    -> std::vector<FramedRecord> {
+  std::vector<FramedRecord> out;
+  std::size_t pos = 0;
+
+  while (pos + kRecordHeaderSize + kRecordFooterSize <= chunk_data.size()) {
+    const std::uint32_t magic = read_u32_le(chunk_data.data() + pos);
+    if (magic != kRecordMagic) {
+      ++pos; // Zero padding or inconsistent leftover bytes
+      continue;
+    }
+
+    const std::uint64_t writer_id = read_u64_le(chunk_data.data() + pos + 4);
+    const std::uint64_t seq = read_u64_le(chunk_data.data() + pos + 12);
+    const std::uint32_t payload_len = read_u32_le(chunk_data.data() + pos + 20);
+    const std::size_t total_len =
+        kRecordHeaderSize + payload_len + kRecordFooterSize;
+
+    if (pos + total_len > chunk_data.size()) {
+      ++pos; // Truncated tail or false magic match
+      continue;
+    }
+
+    const auto expected_crc = static_cast<std::uint32_t>(absl::ComputeCrc32c(
+        chunk_data.substr(pos, kRecordHeaderSize + payload_len)));
+    const std::uint32_t actual_crc =
+        read_u32_le(chunk_data.data() + pos + kRecordHeaderSize + payload_len);
+    if (expected_crc != actual_crc) {
+      ++pos; // Torn/corrupted record fragment
+      continue;
+    }
+
+    // Deduplicate records written more than once due to client retries.
+    if (seen.emplace(writer_id, seq).second) {
+      FramedRecord rec;
+      rec.writer_id = writer_id;
+      rec.seq = seq;
+      rec.file_offset = base_file_offset + pos;
+      rec.payload.assign(chunk_data.data() + pos + kRecordHeaderSize,
+                         payload_len);
+      out.push_back(std::move(rec));
+    }
+
+    pos += total_len;
+  }
+
+  return out;
+}
+
+auto GfsClient::append_record_async(const std::string &path,
+                                    std::string_view payload)
+    -> asio::awaitable<std::expected<std::uint64_t, ClientError>> {
+  const std::size_t framed_len =
+      kRecordHeaderSize + payload.size() + kRecordFooterSize;
+  if (framed_len > config_.max_record_append_bytes_) {
+    co_return std::unexpected(ClientError{
+        .message = "Framed record exceeds max_record_append_bytes (" +
+                   std::to_string(framed_len) + " > " +
+                   std::to_string(config_.max_record_append_bytes_) + ")"});
+  }
+
+  const std::uint64_t writer_id = std::hash<std::string>{}(client_id_);
+  const std::uint64_t seq = record_seq_.fetch_add(1);
+  const std::string frame = encode_record(writer_id, seq, payload);
+
+  co_return co_await append_async(path, frame);
+}
+
+auto GfsClient::append_record(const std::string &path, std::string_view payload)
+    -> std::expected<std::uint64_t, ClientError> {
+  std::promise<std::expected<std::uint64_t, ClientError>> prom;
+  auto fut = prom.get_future();
+  asio::co_spawn(
+      io_context_,
+      [this, &path, payload, &prom]() -> asio::awaitable<void> {
+        prom.set_value(co_await append_record_async(path, payload));
+      },
+      asio::detached);
+  return fut.get();
+}
+
+auto GfsClient::read_records_async(const std::string &path)
+    -> asio::awaitable<std::expected<std::vector<FramedRecord>, ClientError>> {
+  std::vector<FramedRecord> results;
+  std::set<std::pair<std::uint64_t, std::uint64_t>> seen;
+
+  for (std::uint64_t chunk_idx = 0;; ++chunk_idx) {
+    // Check/prefetch location directly so MASTER_NOT_FOUND cleanly ends EOF
+    // (including for empty files or files ending on an exact CHUNK_SIZE).
+    if (!get_cached_read_location(path, chunk_idx)) {
+      gfs_master::GetFileChunksRequest req;
+      req.set_path(path);
+      req.set_start_chunk_index(chunk_idx);
+      req.set_count(options_.read_prefetch_count);
+      auto loc_res = co_await poll_get_file_chunks(req);
+      if (!loc_res) {
+        co_return std::unexpected(
+            ClientError{.message = "GetFileChunks RPC failed: " +
+                                   loc_res.error().error_message()});
+      }
+      if (loc_res->status() == gfs_master::MasterStatus::MASTER_NOT_FOUND ||
+          loc_res->chunks().empty()) {
+        break;
+      }
+      if (loc_res->status() != gfs_master::MasterStatus::MASTER_OK) {
+        co_return std::unexpected(ClientError{
+            .message = "GetFileChunks failed: " + loc_res->error_message()});
+      }
+      for (const auto &chunk_loc : loc_res->chunks()) {
+        put_cached_read_location(path, chunk_loc);
+      }
+    }
+
+    auto chunk_res = co_await read_single_chunk(path, chunk_idx, 0,
+                                                config_.chunk_size_bytes_);
+    if (!chunk_res) {
+      co_return std::unexpected(chunk_res.error());
+    }
+
+    auto recs = scan_records(*chunk_res, chunk_idx * config_.chunk_size_bytes_,
+                             seen);
+    for (auto &rec : recs) {
+      results.push_back(std::move(rec));
+    }
+
+    if (chunk_res->size() < config_.chunk_size_bytes_) {
+      break; // Short read means EOF on the final chunk.
+    }
+  }
+
+  co_return results;
+}
+
+auto GfsClient::read_records(const std::string &path)
+    -> std::expected<std::vector<FramedRecord>, ClientError> {
+  std::promise<std::expected<std::vector<FramedRecord>, ClientError>> prom;
+  auto fut = prom.get_future();
+  asio::co_spawn(
+      io_context_,
+      [this, &path, &prom]() -> asio::awaitable<void> {
+        prom.set_value(co_await read_records_async(path));
       },
       asio::detached);
   return fut.get();
