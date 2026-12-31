@@ -107,6 +107,16 @@ void Chunkserver::register_handlers() {
       },
       helper::RethrowFirstArg{});
 
+  agrpc::register_awaitable_rpc_handler<CommitRecordAppendRPC>(
+      *control_grpc_context_, chunkserver_service_,
+      [self = shared_from_this()](
+          CommitRecordAppendRPC &rpc,
+          gfs_chunkserver::CommitRecordAppendRequest &request)
+          -> asio::awaitable<void> {
+        co_await self->handle_commit_record_append(rpc, request);
+      },
+      helper::RethrowFirstArg{});
+
   agrpc::register_awaitable_rpc_handler<ApplyMutationRPC>(
       *control_grpc_context_, chunkserver_service_,
       [self = shared_from_this()](

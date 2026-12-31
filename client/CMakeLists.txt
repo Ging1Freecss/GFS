@@ -2,6 +2,7 @@ add_executable(client
     main.cpp
     gfs_client.cpp
     gfs_client_write.cpp
+    gfs_client_append.cpp
     gfs_client_read.cpp
     gfs_client.hpp
 )
@@ -17,6 +18,7 @@ add_executable(gfs_trace_demo
     demo_trace.cpp
     gfs_client.cpp
     gfs_client_write.cpp
+    gfs_client_append.cpp
     gfs_client_read.cpp
     ${CMAKE_SOURCE_DIR}/Master/master_server.cpp
     ${CMAKE_SOURCE_DIR}/Master/master_state_meta.cpp

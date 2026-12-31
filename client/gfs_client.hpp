@@ -136,6 +136,16 @@ public:
                   std::uint64_t length)
       -> asio::awaitable<std::expected<std::string, ClientError>>;
 
+  auto append(const std::string &path, std::string_view record)
+      -> std::expected<std::uint64_t, ClientError>;
+
+  auto append_async(const std::string &path, std::string_view record)
+      -> asio::awaitable<std::expected<std::uint64_t, ClientError>>;
+
+  auto get_append_chunk_hint(const std::string &path) -> std::uint64_t;
+  void update_append_chunk_hint(const std::string &path,
+                                std::uint64_t chunk_index);
+
   auto write_single_chunk(const std::string &path, std::uint64_t chunk_index,
                           std::uint64_t chunk_offset, std::string_view slice)
       -> asio::awaitable<std::expected<void, ClientError>>;
@@ -150,6 +160,12 @@ public:
                          std::string primary_endpoint)
       -> asio::awaitable<
           std::expected<gfs_chunkserver::CommitWriteReply, grpc::Status>>;
+
+  auto poll_commit_record_append(
+      gfs_chunkserver::CommitRecordAppendRequest &req,
+      std::string primary_endpoint)
+      -> asio::awaitable<std::expected<gfs_chunkserver::CommitRecordAppendReply,
+                                       grpc::Status>>;
 
   auto poll_get_write_lease(gfs_master::GetWriteLeaseRequest &request)
       -> asio::awaitable<
@@ -210,6 +226,11 @@ private:
   std::mutex read_cache_mutex_;
   std::unordered_map<ChunkCacheKey, ChunkLocationEntry, ChunkCacheKeyHash>
       read_cache_;
+
+  // Per-path tail chunk hint so concurrent/repeated appends skip known-full
+  // chunks instead of probing from chunk_index 0.
+  std::mutex append_hint_mutex_;
+  std::unordered_map<std::string, std::uint64_t> append_chunk_hint_;
 
   // Async gRPC + io_context event loop
   asio::io_context io_context_;

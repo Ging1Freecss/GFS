@@ -55,6 +55,9 @@ public:
 
   using CommitWriteRPC = agrpc::ServerRPC<
       &gfs_chunkserver::ChunkserverService::AsyncService::RequestCommitWrite>;
+  using CommitRecordAppendRPC =
+      agrpc::ServerRPC<&gfs_chunkserver::ChunkserverService::AsyncService::
+                           RequestCommitRecordAppend>;
   // rpc ApplyMutation(ApplyMutationRequest) returns (ApplyMutationReply);
   using ApplyMutationRPC = agrpc::ServerRPC<
       &gfs_chunkserver::ChunkserverService::AsyncService::RequestApplyMutation>;
@@ -128,6 +131,11 @@ public:
 
   auto handle_commit_write(CommitWriteRPC &rpc,
                            gfs_chunkserver::CommitWriteRequest &request)
+      -> asio::awaitable<void>;
+
+  auto handle_commit_record_append(
+      CommitRecordAppendRPC &rpc,
+      gfs_chunkserver::CommitRecordAppendRequest &req)
       -> asio::awaitable<void>;
 
   //      rpc ApplyMutation(ApplyMutationRequest) returns (ApplyMutationReply);

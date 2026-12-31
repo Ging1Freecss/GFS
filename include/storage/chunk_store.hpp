@@ -385,6 +385,7 @@ inline auto ChunkStore::append(chunk_handle_type chunk_handle,
   if (meta.chunk_size + data.size() > config_.chunk_size_bytes_) {
     return std::unexpected<StorageError>(StorageError::ChunkFull);
   }
+
   std::uint64_t assigned_offset = meta.chunk_size;
   auto res = append_internal(meta, chunk_handle, data);
 

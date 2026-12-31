@@ -134,6 +134,7 @@ add_executable(write_read_test
     ${CMAKE_SOURCE_DIR}/chunkserver/chunkserver_client.cpp
     ${CMAKE_SOURCE_DIR}/client/gfs_client.cpp
     ${CMAKE_SOURCE_DIR}/client/gfs_client_write.cpp
+    ${CMAKE_SOURCE_DIR}/client/gfs_client_append.cpp
     ${CMAKE_SOURCE_DIR}/client/gfs_client_read.cpp
 )
 
