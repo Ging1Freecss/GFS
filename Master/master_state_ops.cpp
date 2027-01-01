@@ -21,6 +21,14 @@ auto MasterState::ProcessHeartbeat(const gfs_master::HeartbeatRequest &req,
   std::unique_lock<std::mutex> lk{metadata_mutex_};
 
   if (!server_map_.contains(req.server_id())) {
+    // Unknown server (e.g. Master just restarted from OpLog) sending a routine
+    // empty heartbeat: NACK so it immediately resends a full chunk report to
+    // rebuild the Master's ephemeral chunk_handle -> replicas map.
+    if (!req.is_full_report()) {
+      gfs_master::HeartbeatReply nack;
+      nack.set_acknowledges(false);
+      return nack;
+    }
     server_map_[req.server_id()] =
         ChunkserverInfo{.server_id_ = req.server_id(),
                         .endpoint_ = req.endpoint(),
@@ -30,6 +38,14 @@ auto MasterState::ProcessHeartbeat(const gfs_master::HeartbeatRequest &req,
                         .is_alive_ = true};
   } else {
     ChunkserverInfo &info = server_map_[req.server_id()];
+    // If a previously reaped server wakes up (e.g. after SIGSTOP / partition)
+    // and sends a routine empty heartbeat, reject with acknowledges=false so
+    // it immediately resends a full chunk report for stale GC & replica sync.
+    if (!info.is_alive_ && !req.is_full_report()) {
+      gfs_master::HeartbeatReply nack;
+      nack.set_acknowledges(false);
+      return nack;
+    }
     info.endpoint_ = req.endpoint();
     info.rack_id_ = req.rack_id();
     info.disk_free_bytes_ = req.disk_free_bytes();
@@ -50,6 +66,15 @@ auto MasterState::ProcessHeartbeat(const gfs_master::HeartbeatRequest &req,
       // stale version
       RemoveReplicaLocked(c.chunk_handle(), req.server_id());
       reply.add_delete_chunk_handles(c.chunk_handle());
+      if (auto cf = in_flight_clones_.find(c.chunk_handle());
+          cf != in_flight_clones_.end() &&
+          cf->second.target_server_id == req.server_id()) {
+        in_flight_clones_.erase(cf);
+        if (auto &s_info = server_map_[req.server_id()];
+            s_info.active_clones_ > 0) {
+          s_info.active_clones_--;
+        }
+      }
 
     } else if (c.chunk_version() == it->second.chunk_version_) {
       // just insert, if already there not a issue to use AddReplicaLocked

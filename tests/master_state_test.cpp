@@ -40,6 +40,7 @@ protected:
     hb.set_endpoint(endpoint);
     hb.set_rack_id(rack);
     hb.set_disk_free_bytes(disk_free_bytes);
+    hb.set_is_full_report(true);
     auto reply = state.ProcessHeartbeat(hb, now);
     EXPECT_TRUE(reply.acknowledges());
   }
@@ -243,6 +244,7 @@ TEST_F(MasterStateTest, LeaseReuseExpiryReapingAndHeartbeatReconciliation) {
   stale_hb.set_endpoint("ep1");
   stale_hb.set_rack_id("rack-1");
   stale_hb.set_disk_free_bytes(1000);
+  stale_hb.set_is_full_report(true);
   auto *cr = stale_hb.add_chunks();
   cr->set_chunk_handle(handle);
   cr->set_chunk_version(1);
@@ -363,6 +365,7 @@ TEST_F(MasterStateTest, CheckpointAndCrashRecoveryPreservesAllState) {
   hb.set_endpoint("ep1");
   hb.set_rack_id("rack-1");
   hb.set_disk_free_bytes(1000);
+  hb.set_is_full_report(true);
   auto *c0 = hb.add_chunks();
   c0->set_chunk_handle(handle0);
   c0->set_chunk_version(1);
