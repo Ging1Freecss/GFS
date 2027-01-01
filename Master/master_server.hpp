@@ -34,6 +34,15 @@ public:
   using CreateFileRPC = agrpc::ServerRPC<
       &gfs_master::MasterService::AsyncService::RequestCreateFile>;
 
+  using MkdirRPC =
+      agrpc::ServerRPC<&gfs_master::MasterService::AsyncService::RequestMkdir>;
+
+  using DeleteFileRPC = agrpc::ServerRPC<
+      &gfs_master::MasterService::AsyncService::RequestDeleteFile>;
+
+  using SnapshotRPC = agrpc::ServerRPC<
+      &gfs_master::MasterService::AsyncService::RequestSnapshot>;
+
   using GetFileChunksRPC = agrpc::ServerRPC<
       &gfs_master::MasterService::AsyncService::RequestGetFileChunks>;
 
@@ -61,29 +70,43 @@ private:
       -> asio::awaitable<std::optional<SyncSummary>>;
 
 public:
-  static auto create(std::string host, std::shared_ptr<MasterState> state,
-                     std::size_t num_threads = 4, bool register_signals = true,
-                     std::chrono::milliseconds watchdog_interval =
-                         std::chrono::milliseconds{1000})
-      -> std::shared_ptr<MasterServer> {
+  static auto
+  create(std::string host, std::shared_ptr<MasterState> state,
+         std::size_t num_threads = 4, bool register_signals = true,
+         std::chrono::milliseconds watchdog_interval =
+             std::chrono::milliseconds{1000},
+         std::chrono::milliseconds gc_interval = std::chrono::seconds{60},
+         std::chrono::milliseconds checkpoint_interval = std::chrono::seconds{
+             60}) -> std::shared_ptr<MasterServer> {
     auto server = std::make_shared<MasterServer>(
         Passkey{}, std::move(host), std::move(state), num_threads,
-        register_signals, watchdog_interval);
+        register_signals, watchdog_interval, gc_interval, checkpoint_interval);
     server->init();
     return server;
   }
 
-  explicit MasterServer(Passkey, std::string host,
-                        std::shared_ptr<MasterState> state,
-                        std::size_t num_threads = 4,
-                        bool register_signals = true,
-                        std::chrono::milliseconds watchdog_interval =
-                            std::chrono::milliseconds{1000});
+  explicit MasterServer(
+      Passkey, std::string host, std::shared_ptr<MasterState> state,
+      std::size_t num_threads = 4, bool register_signals = true,
+      std::chrono::milliseconds watchdog_interval =
+          std::chrono::milliseconds{1000},
+      std::chrono::milliseconds gc_interval = std::chrono::seconds{60},
+      std::chrono::milliseconds checkpoint_interval = std::chrono::seconds{60});
 
   ~MasterServer();
 
   auto handle_create_file(CreateFileRPC &rpc,
                           gfs_master::CreateFileRequest &request)
+      -> asio::awaitable<void>;
+
+  auto handle_mkdir(MkdirRPC &rpc, gfs_master::MkdirRequest &request)
+      -> asio::awaitable<void>;
+
+  auto handle_delete_file(DeleteFileRPC &rpc,
+                          gfs_master::DeleteFileRequest &request)
+      -> asio::awaitable<void>;
+
+  auto handle_snapshot(SnapshotRPC &rpc, gfs_master::SnapshotRequest &request)
       -> asio::awaitable<void>;
 
   auto handle_get_file_chunks(GetFileChunksRPC &rpc,
@@ -118,6 +141,12 @@ private:
   int bound_port_{0};
   bool register_signals_{true};
   std::chrono::milliseconds watchdog_interval_;
+  std::chrono::milliseconds gc_interval_;
+  std::chrono::milliseconds checkpoint_interval_;
+  std::chrono::steady_clock::time_point last_gc_time_{};
+  std::chrono::steady_clock::time_point last_checkpoint_time_{};
+  std::atomic<bool> gc_in_flight_{false};
+  std::atomic<bool> checkpoint_in_flight_{false};
   std::atomic<bool> stopped_{false};
 
   // master server side related

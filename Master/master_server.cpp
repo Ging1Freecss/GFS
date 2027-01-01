@@ -32,9 +32,12 @@ namespace gfs {
 MasterServer::MasterServer(Passkey, std::string host,
                            std::shared_ptr<MasterState> state,
                            std::size_t num_threads, bool register_signals,
-                           std::chrono::milliseconds watchdog_interval)
+                           std::chrono::milliseconds watchdog_interval,
+                           std::chrono::milliseconds gc_interval,
+                           std::chrono::milliseconds checkpoint_interval)
     : host_(std::move(host)), register_signals_(register_signals),
-      watchdog_interval_(watchdog_interval),
+      watchdog_interval_(watchdog_interval), gc_interval_(gc_interval),
+      checkpoint_interval_(checkpoint_interval),
       control_work_guard_(asio::make_work_guard(control_io_context_)),
       thread_pool_(num_threads), timer_(control_io_context_),
       state_(std::move(state)) {
@@ -58,6 +61,10 @@ MasterServer::MasterServer(Passkey, std::string host,
     server_shutdown_ = std::make_unique<helper::ServerShutdown>(
         *server_, *control_grpc_context_, &control_io_context_);
   }
+
+  auto now = std::chrono::steady_clock::now();
+  last_gc_time_ = now;
+  last_checkpoint_time_ = now;
 }
 
 MasterServer::~MasterServer() { stop(); }
@@ -107,6 +114,33 @@ void MasterServer::register_handlers() {
       },
       helper::RethrowFirstArg{});
 
+  agrpc::register_awaitable_rpc_handler<MkdirRPC>(
+      *control_grpc_context_, gfs_master_service_,
+      [self = shared_from_this()](
+          MkdirRPC &rpc,
+          gfs_master::MkdirRequest &request) -> asio::awaitable<void> {
+        co_await self->handle_mkdir(rpc, request);
+      },
+      helper::RethrowFirstArg{});
+
+  agrpc::register_awaitable_rpc_handler<DeleteFileRPC>(
+      *control_grpc_context_, gfs_master_service_,
+      [self = shared_from_this()](
+          DeleteFileRPC &rpc,
+          gfs_master::DeleteFileRequest &request) -> asio::awaitable<void> {
+        co_await self->handle_delete_file(rpc, request);
+      },
+      helper::RethrowFirstArg{});
+
+  agrpc::register_awaitable_rpc_handler<SnapshotRPC>(
+      *control_grpc_context_, gfs_master_service_,
+      [self = shared_from_this()](
+          SnapshotRPC &rpc,
+          gfs_master::SnapshotRequest &request) -> asio::awaitable<void> {
+        co_await self->handle_snapshot(rpc, request);
+      },
+      helper::RethrowFirstArg{});
+
   agrpc::register_awaitable_rpc_handler<GetFileChunksRPC>(
       *control_grpc_context_, gfs_master_service_,
       [self = shared_from_this()](
@@ -141,6 +175,52 @@ void MasterServer::run_watchdog() {
     state_->ReapDeadChunkservers(now);
     state_->ExpireLeases(now);
     state_->ScheduleReReplication(now);
+
+    if (gc_interval_ > std::chrono::milliseconds(0) &&
+        (now - last_gc_time_) >= gc_interval_ &&
+        !gc_in_flight_.exchange(true)) {
+      gc_in_flight_.store(false);
+      last_gc_time_ = now;
+      asio::co_spawn(
+          thread_pool_,
+          [self = shared_from_this(), now]() -> asio::awaitable<void> {
+            auto res = self->state_->GarbageCollectHiddenFiles();
+
+            if (!res) {
+              std::cerr << "error in garbage collection " << res.error()
+                        << std::endl;
+            } else {
+              std::cout << "garbage collected " << res.value() << std::endl;
+            }
+
+            co_return;
+          },
+          asio::detached);
+    }
+
+    if (checkpoint_interval_ > std::chrono::milliseconds(0) &&
+        (now - last_checkpoint_time_) >= checkpoint_interval_ &&
+        !checkpoint_in_flight_.exchange(true)) {
+
+      checkpoint_in_flight_.store(false);
+      last_checkpoint_time_ = now;
+
+      asio::co_spawn(
+          thread_pool_,
+          [self = shared_from_this(), now]() -> asio::awaitable<void> {
+            auto res = self->state_->CreateCheckpoint();
+
+            if (!res) {
+              std::cerr << "error in creating checkpoint " << res.error()
+                        << std::endl;
+            } else {
+              std::cout << "checkpoint creation successful " << std::endl;
+            }
+
+            co_return;
+          },
+          asio::detached);
+    }
   }
 }
 
@@ -191,14 +271,111 @@ auto MasterServer::handle_create_file(CreateFileRPC &rpc,
   co_await rpc.finish(reply, grpc::Status::OK);
 }
 
+auto MasterServer::handle_mkdir(MkdirRPC &rpc,
+                                gfs_master::MkdirRequest &request)
+    -> asio::awaitable<void> {
+  gfs_master::MkdirReply reply;
+  if (request.path().empty()) {
+    reply.set_status(gfs_master::MasterStatus::MASTER_INVALID_PATH);
+    reply.set_error_message("path must not be empty");
+    co_await rpc.finish(reply, grpc::Status::OK);
+    co_return;
+  }
+
+  auto res = co_await asio::co_spawn(
+      thread_pool_,
+      [self = shared_from_this(),
+       path = std::filesystem::path{request.path()}]()
+          -> asio::awaitable<std::expected<void, gfs_master::MasterStatus>> {
+        co_return self->state_->Mkdir(path);
+      },
+      asio::use_awaitable);
+
+  if (!res) {
+    reply.set_status(res.error());
+    reply.set_error_message("Mkdir failed");
+    co_await rpc.finish(reply, grpc::Status::OK);
+    co_return;
+  }
+
+  reply.set_status(gfs_master::MasterStatus::MASTER_OK);
+  std::cout << "[Master] Mkdir path=" << request.path() << " -> MASTER_OK\n";
+  co_await rpc.finish(reply, grpc::Status::OK);
+}
+
+auto MasterServer::handle_delete_file(DeleteFileRPC &rpc,
+                                      gfs_master::DeleteFileRequest &request)
+    -> asio::awaitable<void> {
+  gfs_master::DeleteFileReply reply;
+  if (request.path().empty()) {
+    reply.set_status(gfs_master::MasterStatus::MASTER_INVALID_PATH);
+    reply.set_error_message("path must not be empty");
+    co_await rpc.finish(reply, grpc::Status::OK);
+    co_return;
+  }
+
+  auto res = co_await asio::co_spawn(
+      thread_pool_,
+      [self = shared_from_this(), path = request.path()]()
+          -> asio::awaitable<std::expected<void, gfs_master::MasterStatus>> {
+        co_return self->state_->DeleteFile(path);
+      },
+      asio::use_awaitable);
+
+  if (!res) {
+    reply.set_status(res.error());
+    reply.set_error_message("DeleteFile failed");
+    co_await rpc.finish(reply, grpc::Status::OK);
+    co_return;
+  }
+
+  reply.set_status(gfs_master::MasterStatus::MASTER_OK);
+  std::cout << "[Master] DeleteFile path=" << request.path()
+            << " -> MASTER_OK\n";
+  co_await rpc.finish(reply, grpc::Status::OK);
+}
+
+auto MasterServer::handle_snapshot(SnapshotRPC &rpc,
+                                   gfs_master::SnapshotRequest &request)
+    -> asio::awaitable<void> {
+  gfs_master::SnapshotReply reply;
+  if (request.src_path().empty() || request.dst_path().empty()) {
+    reply.set_status(gfs_master::MasterStatus::MASTER_INVALID_PATH);
+    reply.set_error_message("src_path and dst_path must not be empty");
+    co_await rpc.finish(reply, grpc::Status::OK);
+    co_return;
+  }
+
+  auto res = co_await asio::co_spawn(
+      thread_pool_,
+      [self = shared_from_this(), src_path = request.src_path(),
+       dst_path = request.dst_path()]()
+          -> asio::awaitable<std::expected<void, gfs_master::MasterStatus>> {
+        co_return self->state_->Snapshot(src_path, dst_path);
+      },
+      asio::use_awaitable);
+
+  if (!res) {
+    reply.set_status(res.error());
+    reply.set_error_message("Snapshot failed");
+    co_await rpc.finish(reply, grpc::Status::OK);
+    co_return;
+  }
+
+  reply.set_status(gfs_master::MasterStatus::MASTER_OK);
+  std::cout << "[Master] Snapshot src=" << request.src_path()
+            << " dst=" << request.dst_path() << " -> MASTER_OK\n";
+  co_await rpc.finish(reply, grpc::Status::OK);
+}
+
 auto MasterServer::handle_get_file_chunks(
     GetFileChunksRPC &rpc, gfs_master::GetFileChunksRequest &request)
     -> asio::awaitable<void> {
   auto reply = state_->GetFileChunks(request);
   std::cout << "[Master] GetFileChunks path=" << request.path()
             << " start=" << request.start_chunk_index()
-            << " count=" << request.count()
-            << " -> returned " << reply.chunks_size() << " chunk(s)\n";
+            << " count=" << request.count() << " -> returned "
+            << reply.chunks_size() << " chunk(s)\n";
   co_await rpc.finish(reply, grpc::Status::OK);
 }
 
@@ -374,7 +551,8 @@ auto MasterServer::handle_get_write_lease(
               << " v=" << result.reply.chunk_version()
               << " primary=" << result.reply.primary_endpoint()
               << " secondaries=" << result.reply.secondary_endpoint_size()
-              << " new_chunk=" << (result.chunk_newly_allocated ? "true" : "false")
+              << " new_chunk="
+              << (result.chunk_newly_allocated ? "true" : "false")
               << " -> syncing version to replicas\n";
 
     // RAII guard ensures handle is erased and all waiters are woken on exit.

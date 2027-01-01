@@ -131,6 +131,22 @@ public:
                          std::int64_t replication_factor = 0)
       -> asio::awaitable<std::expected<void, ClientError>>;
 
+  auto mkdir(const std::string &path) -> std::expected<void, ClientError>;
+
+  auto mkdir_async(const std::string &path)
+      -> asio::awaitable<std::expected<void, ClientError>>;
+
+  auto delete_file(const std::string &path) -> std::expected<void, ClientError>;
+
+  auto delete_file_async(const std::string &path)
+      -> asio::awaitable<std::expected<void, ClientError>>;
+
+  auto snapshot(const std::string &src_path, const std::string &dst_path)
+      -> std::expected<void, ClientError>;
+
+  auto snapshot_async(const std::string &src_path, const std::string &dst_path)
+      -> asio::awaitable<std::expected<void, ClientError>>;
+
   auto write(const std::string &path, std::uint64_t file_offset,
              std::string_view data) -> std::expected<void, ClientError>;
 

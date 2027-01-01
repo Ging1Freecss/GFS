@@ -386,4 +386,146 @@ auto GfsClient::create_file(const std::string &path,
   return fut.get();
 }
 
+auto GfsClient::mkdir_async(const std::string &path)
+    -> asio::awaitable<std::expected<void, ClientError>> {
+  using RPC =
+      agrpc::ClientRPC<&gfs_master::MasterService::Stub::PrepareAsyncMkdir>;
+
+  gfs_master::MkdirRequest req;
+  req.set_path(path);
+
+  grpc::ClientContext ctx;
+  ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(6));
+
+  gfs_master::MkdirReply reply;
+  grpc::Status status =
+      co_await RPC::request(*grpc_context_, *master_stub_, ctx, req, reply);
+
+  if (!status.ok()) {
+    co_return std::unexpected(
+        ClientError{.message = "Mkdir RPC failed: " + status.error_message()});
+  }
+  if (reply.status() != gfs_master::MasterStatus::MASTER_OK) {
+    co_return std::unexpected(ClientError{
+        .message = reply.error_message().empty() ? "Mkdir failed"
+                                                 : reply.error_message()});
+  }
+
+  co_return std::expected<void, ClientError>{};
+}
+
+auto GfsClient::mkdir(const std::string &path)
+    -> std::expected<void, ClientError> {
+  std::promise<std::expected<void, ClientError>> prom;
+  auto fut = prom.get_future();
+  asio::co_spawn(
+      io_context_,
+      [this, &path, &prom]() -> asio::awaitable<void> {
+        prom.set_value(co_await mkdir_async(path));
+      },
+      asio::detached);
+  return fut.get();
+}
+
+auto GfsClient::delete_file_async(const std::string &path)
+    -> asio::awaitable<std::expected<void, ClientError>> {
+  using RPC = agrpc::ClientRPC<
+      &gfs_master::MasterService::Stub::PrepareAsyncDeleteFile>;
+
+  gfs_master::DeleteFileRequest req;
+  req.set_path(path);
+
+  grpc::ClientContext ctx;
+  ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(6));
+
+  gfs_master::DeleteFileReply reply;
+  grpc::Status status =
+      co_await RPC::request(*grpc_context_, *master_stub_, ctx, req, reply);
+
+  if (!status.ok()) {
+    co_return std::unexpected(ClientError{
+        .message = "DeleteFile RPC failed: " + status.error_message()});
+  }
+  if (reply.status() != gfs_master::MasterStatus::MASTER_OK) {
+    co_return std::unexpected(ClientError{
+        .message = reply.error_message().empty() ? "DeleteFile failed"
+                                                 : reply.error_message()});
+  }
+
+  // Purge all cached metadata for the deleted path.
+  {
+    std::lock_guard<std::mutex> lk{lease_cache_mutex_};
+    std::erase_if(lease_cache_,
+                  [&path](const auto &kv) { return kv.first.path == path; });
+  }
+  {
+    std::lock_guard<std::mutex> lk{read_cache_mutex_};
+    std::erase_if(read_cache_,
+                  [&path](const auto &kv) { return kv.first.path == path; });
+  }
+  {
+    std::lock_guard<std::mutex> lk{append_hint_mutex_};
+    append_chunk_hint_.erase(path);
+  }
+
+  co_return std::expected<void, ClientError>{};
+}
+
+auto GfsClient::delete_file(const std::string &path)
+    -> std::expected<void, ClientError> {
+  std::promise<std::expected<void, ClientError>> prom;
+  auto fut = prom.get_future();
+  asio::co_spawn(
+      io_context_,
+      [this, &path, &prom]() -> asio::awaitable<void> {
+        prom.set_value(co_await delete_file_async(path));
+      },
+      asio::detached);
+  return fut.get();
+}
+
+auto GfsClient::snapshot_async(const std::string &src_path,
+                               const std::string &dst_path)
+    -> asio::awaitable<std::expected<void, ClientError>> {
+  using RPC =
+      agrpc::ClientRPC<&gfs_master::MasterService::Stub::PrepareAsyncSnapshot>;
+
+  gfs_master::SnapshotRequest req;
+  req.set_src_path(src_path);
+  req.set_dst_path(dst_path);
+
+  grpc::ClientContext ctx;
+  ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(6));
+
+  gfs_master::SnapshotReply reply;
+  grpc::Status status =
+      co_await RPC::request(*grpc_context_, *master_stub_, ctx, req, reply);
+
+  if (!status.ok()) {
+    co_return std::unexpected(ClientError{
+        .message = "Snapshot RPC failed: " + status.error_message()});
+  }
+  if (reply.status() != gfs_master::MasterStatus::MASTER_OK) {
+    co_return std::unexpected(ClientError{
+        .message = reply.error_message().empty() ? "Snapshot failed"
+                                                 : reply.error_message()});
+  }
+
+  co_return std::expected<void, ClientError>{};
+}
+
+auto GfsClient::snapshot(const std::string &src_path,
+                         const std::string &dst_path)
+    -> std::expected<void, ClientError> {
+  std::promise<std::expected<void, ClientError>> prom;
+  auto fut = prom.get_future();
+  asio::co_spawn(
+      io_context_,
+      [this, &src_path, &dst_path, &prom]() -> asio::awaitable<void> {
+        prom.set_value(co_await snapshot_async(src_path, dst_path));
+      },
+      asio::detached);
+  return fut.get();
+}
+
 } // namespace gfs

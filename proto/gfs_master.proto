@@ -23,6 +23,30 @@ message CreateFileReply {
   string error_message = 2;
 }
 
+message MkdirRequest { string path = 1; }
+
+message MkdirReply {
+  MasterStatus status = 1;
+  string error_message = 2;
+}
+
+message DeleteFileRequest { string path = 1; }
+
+message DeleteFileReply {
+  MasterStatus status = 1;
+  string error_message = 2;
+}
+
+message SnapshotRequest {
+  string src_path = 1;
+  string dst_path = 2;
+}
+
+message SnapshotReply {
+  MasterStatus status = 1;
+  string error_message = 2;
+}
+
 // ------- Read Path Metadata -----------
 
 message GetFileChunksRequest {
@@ -174,6 +198,12 @@ service MasterService {
     namespace table
   */
   rpc CreateFile(CreateFileRequest) returns (CreateFileReply);
+
+  rpc Mkdir(MkdirRequest) returns (MkdirReply);
+
+  rpc DeleteFile(DeleteFileRequest) returns (DeleteFileReply);
+
+  rpc Snapshot(SnapshotRequest) returns (SnapshotReply);
 
   /*
     Direction: Client -> Master

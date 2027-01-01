@@ -47,7 +47,10 @@ void print_usage() {
       << "              [--dead-timeout-ms ms] [--hb-interval-ms ms] [--rf n]\n"
       << "              <command> [args...]\n\n"
       << "Commands:\n"
+      << "  mkdir <path>\n"
       << "  create <path> [rf]\n"
+      << "  delete <path>\n"
+      << "  snapshot <src_path> <dst_path>\n"
       << "  write <path> <offset> <file>\n"
       << "  append-record <path> <text>\n"
       << "  read <path> <offset> <length>\n"
@@ -111,7 +114,52 @@ int main(int argc, const char **argv) {
   const std::string &cmd = positional[0];
   int exit_code = 0;
 
-  if (cmd == "create") {
+  if (cmd == "mkdir") {
+    if (positional.size() < 2) {
+      print_usage();
+      client.stop();
+      return 1;
+    }
+    auto res = client.mkdir(positional[1]);
+    if (!res) {
+      std::cout << "{\"ok\":false,\"error\":\""
+                << json_escape(res.error().message) << "\"}\n";
+      exit_code = 1;
+    } else {
+      std::cout << "{\"ok\":true,\"path\":\"" << json_escape(positional[1])
+                << "\"}\n";
+    }
+  } else if (cmd == "delete") {
+    if (positional.size() < 2) {
+      print_usage();
+      client.stop();
+      return 1;
+    }
+    auto res = client.delete_file(positional[1]);
+    if (!res) {
+      std::cout << "{\"ok\":false,\"error\":\""
+                << json_escape(res.error().message) << "\"}\n";
+      exit_code = 1;
+    } else {
+      std::cout << "{\"ok\":true,\"path\":\"" << json_escape(positional[1])
+                << "\"}\n";
+    }
+  } else if (cmd == "snapshot") {
+    if (positional.size() < 3) {
+      print_usage();
+      client.stop();
+      return 1;
+    }
+    auto res = client.snapshot(positional[1], positional[2]);
+    if (!res) {
+      std::cout << "{\"ok\":false,\"error\":\""
+                << json_escape(res.error().message) << "\"}\n";
+      exit_code = 1;
+    } else {
+      std::cout << "{\"ok\":true,\"src\":\"" << json_escape(positional[1])
+                << "\",\"dst\":\"" << json_escape(positional[2]) << "\"}\n";
+    }
+  } else if (cmd == "create") {
     if (positional.size() < 2) {
       print_usage();
       client.stop();
