@@ -42,6 +42,11 @@ struct CheckpointTrieNodeRecord {
   std::chrono::system_clock::time_point hidden_deleted_at_{};
 };
 
+struct DerivedChunkInfo {
+  std::uint64_t target_replication_factor{0};
+  bool has_live_ref{false};
+};
+
 class NamespaceTrie {
 private:
   std::unique_ptr<TrieNode> root_;
@@ -63,6 +68,10 @@ private:
   // deleting).
   void CollectChunkHandlesRecursive(const TrieNode *node,
                                     std::vector<std::uint64_t> &out) const;
+
+  void CollectChunkDerivedInfoRecursive(
+      const TrieNode *node, bool in_hidden,
+      std::unordered_map<std::uint64_t, DerivedChunkInfo> &out) const;
 
   // Recursively serializes node and its children in pre-order DFS for
   // checkpointing.
@@ -162,6 +171,12 @@ public:
 
   auto Exist(const std::vector<std::string> &segments)
       -> std::expected<void, gfs_master::MasterStatus>;
+
+  /// Walks the entire trie once (under shared lock) and computes each chunk's
+  /// max target replication factor and whether any live (non-/.hidden) file
+  /// references it.
+  auto CollectChunkDerivedInfo() const
+      -> std::unordered_map<std::uint64_t, DerivedChunkInfo>;
 };
 
 // segments element with index 0 to limit-2 has to
@@ -658,5 +673,47 @@ inline auto NamespaceTrie::Exist(const std::vector<std::string> &segments)
   }
 
   return {};
+}
+
+inline void NamespaceTrie::CollectChunkDerivedInfoRecursive(
+    const TrieNode *node, bool in_hidden,
+    std::unordered_map<std::uint64_t, DerivedChunkInfo> &out) const {
+  if (!node) {
+    return;
+  }
+
+  if (!node->is_directory_) {
+    if (node->file_meta_.has_value()) {
+      const FileMetadata &fm = node->file_meta_.value();
+      const bool is_live = (!in_hidden && !fm.is_deleted_);
+      for (std::uint64_t handle : fm.chunk_handles_) {
+        auto &info = out[handle];
+        if (fm.replication_factor_ > info.target_replication_factor) {
+          info.target_replication_factor = fm.replication_factor_;
+        }
+        if (is_live) {
+          info.has_live_ref = true;
+        }
+      }
+    }
+    return;
+  }
+
+  const bool is_root = (node == root_.get());
+  for (const auto &[child_name, child_ptr] : node->children_) {
+    const bool child_in_hidden =
+        in_hidden || (is_root && child_name == ".hidden");
+    CollectChunkDerivedInfoRecursive(child_ptr.get(), child_in_hidden, out);
+  }
+}
+
+inline auto NamespaceTrie::CollectChunkDerivedInfo() const
+    -> std::unordered_map<std::uint64_t, DerivedChunkInfo> {
+  std::shared_lock<std::shared_mutex> lk{tree_mtx_};
+  std::unordered_map<std::uint64_t, DerivedChunkInfo> out;
+  if (root_) {
+    CollectChunkDerivedInfoRecursive(root_.get(), false, out);
+  }
+  return out;
 }
 } // namespace gfs

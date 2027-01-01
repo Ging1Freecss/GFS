@@ -111,6 +111,13 @@ public:
   auto delete_chunk(chunk_handle_type chunk_handle)
       -> std::expected<void, StorageError>;
 
+  // Atomically installs a full chunk replica pulled from a healthy peer during
+  // re-replication or rebalancing. Rejects if a newer local version exists.
+  auto install_cloned_chunk(chunk_handle_type chunk_handle,
+                            chunk_version_type chunk_version,
+                            std::string_view data)
+      -> std::expected<void, StorageError>;
+
   [[nodiscard]] auto list_chunks() const -> std::vector<ChunkSummary>;
 
   auto get_data_file_path(chunk_handle_type chunk_handle)
@@ -496,6 +503,62 @@ inline auto ChunkStore::delete_chunk(chunk_handle_type chunk_handle)
   }
 
   chunks_table_.erase(it);
+  return {};
+}
+
+inline auto ChunkStore::install_cloned_chunk(chunk_handle_type chunk_handle,
+                                             chunk_version_type chunk_version,
+                                             std::string_view data)
+    -> std::expected<void, StorageError> {
+  if (data.size() > config_.chunk_size_bytes_) {
+    return std::unexpected(StorageError::OffsetOutOfBounds);
+  }
+
+  auto it = chunks_table_.find(chunk_handle);
+  const bool existed = (it != chunks_table_.end());
+  if (existed && !it->second.is_currupted &&
+      it->second.chunk_version > chunk_version) {
+    return std::unexpected(StorageError::StaleVersion);
+  }
+
+  const std::size_t B = config_.checksum_block_size_bytes_;
+  ChunkMeta meta;
+  meta.chunk_version = chunk_version;
+  meta.chunk_size = data.size();
+  meta.is_currupted = false;
+  meta.check_sums.reserve((data.size() + B - 1) / B);
+
+  for (std::size_t pos = 0; pos < data.size(); pos += B) {
+    const std::size_t len = std::min(B, data.size() - pos);
+    meta.check_sums.push_back(absl::ComputeCrc32c(data.substr(pos, len)));
+  }
+  meta.num_block = static_cast<num_blocks_type>(meta.check_sums.size());
+
+  // Atomically stage and swap chunk_<H>.data.
+  AtomicFile data_file{get_data_file_path(chunk_handle)};
+  if (!data.empty()) {
+    data_file.stream().write(data.data(),
+                             static_cast<std::streamsize>(data.size()));
+    if (!data_file.stream().good()) {
+      return std::unexpected(StorageError::IoError);
+    }
+  }
+  if (auto commit_res = data_file.commit(); !commit_res) {
+    return commit_res;
+  }
+
+  // Atomically stage and swap chunk_<H>.meta.
+  if (auto meta_res = flush_meta(chunk_handle, meta); !meta_res) {
+    if (!existed) {
+      std::error_code rm_ec;
+      std::filesystem::remove(get_data_file_path(chunk_handle), rm_ec);
+    } else {
+      it->second.is_currupted = true;
+    }
+    return meta_res;
+  }
+
+  chunks_table_[chunk_handle] = std::move(meta);
   return {};
 }
 

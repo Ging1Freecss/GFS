@@ -27,6 +27,7 @@
 #include <filesystem>
 #include <grpcpp/server.h>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -133,9 +134,9 @@ public:
                            gfs_chunkserver::CommitWriteRequest &request)
       -> asio::awaitable<void>;
 
-  auto handle_commit_record_append(
-      CommitRecordAppendRPC &rpc,
-      gfs_chunkserver::CommitRecordAppendRequest &req)
+  auto
+  handle_commit_record_append(CommitRecordAppendRPC &rpc,
+                              gfs_chunkserver::CommitRecordAppendRequest &req)
       -> asio::awaitable<void>;
 
   //      rpc ApplyMutation(ApplyMutationRequest) returns (ApplyMutationReply);
@@ -161,6 +162,13 @@ public:
       -> asio::awaitable<std::expected<void, gfs_chunkserver::MutationStatus>>;
 
   auto start_heart_beats() -> asio::awaitable<void>;
+
+  auto clone_chunk(std::vector<gfs_master::CloneCommand> to_clone)
+      -> asio::awaitable<void>;
+
+  auto poll_read_chunk(const std::string &endpoint,
+                       gfs_chunkserver::ReadChunkRequest &request)
+      -> asio::awaitable<std::expected<std::string, grpc::Status>>;
 
   [[nodiscard]] auto port() const noexcept -> int { return bound_port_; }
   [[nodiscard]] auto advertised_endpoint() const noexcept
@@ -221,6 +229,12 @@ private:
   // Storage & lease state (active_leases_ accessed on control context only)
   ChunkStore chunk_store_;
   std::unordered_map<std::uint64_t, ActiveLease> active_leases_;
+
+  // Delta chunk reports (completed clones, newly detected bitrot) drained into
+  // routine heartbeats. Guarded by mutex because producers run on
+  // data_io_context_ while start_heart_beats() runs on control_io_context_.
+  std::mutex pending_reports_mutex_;
+  std::vector<gfs_master::ChunkReport> pending_chunk_reports_;
 
   // Separate stub caches per gRPC context so control and data threads never
   // share an unsynchronized map.

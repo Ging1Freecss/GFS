@@ -39,6 +39,12 @@ struct ChunkMetadata {
   std::uint64_t chunk_version_{1}; // persistent
   std::uint64_t ref_count_{1};     // persistent
 
+  // Derived from NamespaceTrie (not persisted in oplog/checkpoint):
+  // max replication_factor_ across referencing files, and true iff no live
+  // (non-/.hidden) file still references this chunk.
+  std::uint64_t target_replication_factor_{3};
+  bool is_deleted_{false};
+
   // Ephemeral state (rebuilt from Heartbeats, not persisted)
   std::unordered_set<std::string>
       replicas_; // store server id of where chunk replicas is
@@ -65,6 +71,16 @@ struct ChunkserverInfo {
   // timestamps of when new chunks were assigned to that Chunkserver
   std::deque<std::chrono::steady_clock::time_point> recent_creations_;
   std::unordered_set<std::uint64_t> hosted_chunks_;
+
+  // Ephemeral re-replication state (not persisted)
+  std::size_t active_clones_{0};
+  std::vector<gfs_master::CloneCommand> pending_clones_;
+};
+
+struct InFlightClone {
+  std::string target_server_id;
+  std::uint64_t target_version{0};
+  std::chrono::steady_clock::time_point started_at{};
 };
 
 class MasterState {
@@ -80,10 +96,14 @@ private:
   mutable std::mutex metadata_mutex_;
   std::unordered_map<std::uint64_t, ChunkMetadata> chunk_map_;
   std::unordered_map<std::string, ChunkserverInfo> server_map_;
+  std::unordered_map<std::uint64_t, InFlightClone> in_flight_clones_;
   std::uint64_t next_chunk_handle_{1};
 
   static constexpr std::size_t kCreationCap = 10;
   static constexpr auto kCreationWindow = std::chrono::seconds{60};
+  static constexpr std::size_t kMaxClusterClones = 16;
+  static constexpr std::size_t kMaxServerClones = 4;
+  static constexpr auto kCloneTimeout = std::chrono::seconds{30};
 
 public:
   explicit MasterState(std::filesystem::path state_dir,
@@ -105,6 +125,8 @@ public:
 
   void ReapDeadChunkservers(std::chrono::steady_clock::time_point now);
   void ExpireLeases(std::chrono::steady_clock::time_point now);
+  void ScheduleReReplication(std::chrono::steady_clock::time_point now);
+  void RefreshChunkDerivedMetadata();
   [[nodiscard]] auto AliveServerCount() const -> std::size_t;
 
   // use when primary fails , to remove lease

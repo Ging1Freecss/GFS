@@ -140,6 +140,7 @@ void MasterServer::run_watchdog() {
   if (state_) {
     state_->ReapDeadChunkservers(now);
     state_->ExpireLeases(now);
+    state_->ScheduleReReplication(now);
   }
 }
 

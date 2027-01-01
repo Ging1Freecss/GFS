@@ -508,6 +508,21 @@ auto Chunkserver::handle_commit_record_append(
                                           buf_ptr->data_);
             gfs_chunkserver::CommitRecordAppendReply local_reply;
 
+            auto report_corrupt_if_needed = [&](StorageError err) {
+              if (err == StorageError::ChecksumMismatch ||
+                  err == StorageError::MetaCorrupted ||
+                  err == StorageError::IoError) {
+                gfs_master::ChunkReport report;
+                report.set_chunk_handle(chunk_handle);
+                report.set_chunk_version(chunk_version);
+                report.set_chunk_size(0);
+                report.set_is_corrupted(true);
+
+                std::lock_guard<std::mutex> lk{self->pending_reports_mutex_};
+                self->pending_chunk_reports_.push_back(std::move(report));
+              }
+            };
+
             if (!append_res) {
               if (append_res.error() == StorageError::ChunkFull) {
                 if (auto padding_res = self->chunk_store_.pad_to_max(
@@ -516,12 +531,14 @@ auto Chunkserver::handle_commit_record_append(
                   local_reply.set_status(
                       gfs_chunkserver::MutationStatus::CHUNK_FULL_RETRY_NEXT);
                 } else {
+                  report_corrupt_if_needed(padding_res.error());
                   local_reply.set_status(
                       to_mutation_status(padding_res.error()));
                   local_reply.set_error_message(
                       std::string{to_string(padding_res.error())});
                 }
               } else {
+                report_corrupt_if_needed(append_res.error());
                 local_reply.set_status(to_mutation_status(append_res.error()));
                 local_reply.set_error_message(
                     std::string{to_string(append_res.error())});
@@ -758,6 +775,18 @@ auto Chunkserver::handle_commit_write(
                                                      buf_ptr->data_);
 
         if (!res_write) {
+          if (res_write.error() == StorageError::ChecksumMismatch ||
+              res_write.error() == StorageError::MetaCorrupted ||
+              res_write.error() == StorageError::IoError) {
+            gfs_master::ChunkReport report;
+            report.set_chunk_handle(handle);
+            report.set_chunk_version(version);
+            report.set_chunk_size(0);
+            report.set_is_corrupted(true);
+
+            std::lock_guard<std::mutex> lk{self->pending_reports_mutex_};
+            self->pending_chunk_reports_.push_back(std::move(report));
+          }
           gfs_chunkserver::ApplyMutationReply reply;
           reply.set_error_message(std::string{to_string(res_write.error())});
           reply.set_status(to_mutation_status(res_write.error()));
@@ -859,6 +888,19 @@ auto Chunkserver::drain_pending_mutations(std::uint64_t chunk_handle,
       if (post_sec.chunk_version == active_version) {
         post_sec.expected_serial++;
       }
+    }
+
+    if (!write_res && (write_res.error() == StorageError::ChecksumMismatch ||
+                       write_res.error() == StorageError::MetaCorrupted ||
+                       write_res.error() == StorageError::IoError)) {
+      gfs_master::ChunkReport report;
+      report.set_chunk_handle(chunk_handle);
+      report.set_chunk_version(pm.chunk_version);
+      report.set_chunk_size(0);
+      report.set_is_corrupted(true);
+
+      std::lock_guard<std::mutex> lk{pending_reports_mutex_};
+      pending_chunk_reports_.push_back(std::move(report));
     }
 
     const auto status = write_res ? gfs_chunkserver::MutationStatus::MUTATION_OK
@@ -1071,6 +1113,17 @@ auto Chunkserver::handle_read_chunk(ReadChunkRPC &rpc,
       asio::use_awaitable);
 
   if (!res_read) {
+    if (res_read.error() == StorageError::ChecksumMismatch ||
+        res_read.error() == StorageError::MetaCorrupted) {
+      gfs_master::ChunkReport report;
+      report.set_chunk_handle(chunk_handle);
+      report.set_chunk_version(chunk_version);
+      report.set_chunk_size(0);
+      report.set_is_corrupted(true);
+
+      std::lock_guard<std::mutex> lk{pending_reports_mutex_};
+      pending_chunk_reports_.push_back(std::move(report));
+    }
     std::cout << "[Chunk " << server_id_
               << "] ReadChunk handle=" << chunk_handle << " v=" << chunk_version
               << " off=" << offset << " len=" << length

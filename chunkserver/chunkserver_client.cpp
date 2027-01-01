@@ -5,6 +5,7 @@
 #include <agrpc/client_rpc.hpp>
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/co_spawn.hpp>
+#include <boost/asio/detached.hpp>
 #include <boost/asio/redirect_error.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/system/detail/error_code.hpp>
@@ -43,6 +44,10 @@ auto Chunkserver::start_heart_beats() -> asio::awaitable<void> {
     request.set_is_full_report(needs_full_report);
 
     if (needs_full_report) {
+      {
+        std::lock_guard<std::mutex> lk{pending_reports_mutex_};
+        pending_chunk_reports_.clear();
+      }
       auto chunks = co_await asio::co_spawn(
           store_strand_,
           [self = shared_from_this()]()
@@ -57,6 +62,15 @@ auto Chunkserver::start_heart_beats() -> asio::awaitable<void> {
         cr->set_chunk_version(summary.chunk_version);
         cr->set_chunk_size(summary.chunk_size);
         cr->set_is_corrupted(summary.is_corrupted);
+      }
+    } else {
+      std::vector<gfs_master::ChunkReport> delta_reports;
+      {
+        std::lock_guard<std::mutex> lk{pending_reports_mutex_};
+        delta_reports.swap(pending_chunk_reports_);
+      }
+      for (auto &cr : delta_reports) {
+        *request.add_chunks() = std::move(cr);
       }
     }
 
@@ -118,6 +132,19 @@ auto Chunkserver::start_heart_beats() -> asio::awaitable<void> {
           }
         }
       }
+
+      // Dispatch clone commands on data_io_context_ so heartbeats never block.
+      if (!reply.clone_commands().empty()) {
+        std::vector<gfs_master::CloneCommand> to_clone(
+            reply.clone_commands().begin(), reply.clone_commands().end());
+        asio::co_spawn(
+            data_io_context_,
+            [self = shared_from_this(),
+             cmds = std::move(to_clone)]() mutable -> asio::awaitable<void> {
+              co_await self->clone_chunk(std::move(cmds));
+            },
+            asio::detached);
+      }
     }
 
     if (stopped_.load()) {
@@ -174,6 +201,36 @@ auto Chunkserver::poll_apply_mutation(
   }
 
   co_return reply;
+}
+
+auto Chunkserver::poll_read_chunk(const std::string &endpoint,
+                                  gfs_chunkserver::ReadChunkRequest &request)
+    -> asio::awaitable<std::expected<std::string, grpc::Status>> {
+  using RPC = agrpc::ClientRPC<
+      &gfs_chunkserver::ChunkserverService::Stub::PrepareAsyncReadChunk>;
+
+  RPC rpc{*data_grpc_context_};
+  rpc.context().set_deadline(std::chrono::system_clock::now() +
+                             std::chrono::seconds(10));
+
+  auto stub_ = get_or_create_data_stub(endpoint);
+  if (!(co_await rpc.start(*stub_, request))) {
+    co_return std::unexpected(co_await rpc.finish());
+  }
+
+  std::string out;
+  out.reserve(static_cast<std::size_t>(request.length()));
+  gfs_chunkserver::ReadChunkSlice slice;
+  while (co_await rpc.read(slice)) {
+    out.append(slice.payload());
+  }
+
+  const grpc::Status status = co_await rpc.finish();
+  if (!status.ok()) {
+    co_return std::unexpected(status);
+  }
+
+  co_return out;
 }
 
 } // namespace gfs

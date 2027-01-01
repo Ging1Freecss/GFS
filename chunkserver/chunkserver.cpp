@@ -3,10 +3,12 @@
 
 #include <agrpc/register_awaitable_rpc_handler.hpp>
 #include <agrpc/run.hpp>
+#include <boost/asio/as_tuple.hpp>
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
 #include <boost/asio/strand.hpp>
+#include <boost/asio/use_awaitable.hpp>
 #include <grpcpp/create_channel.h>
 #include <grpcpp/security/credentials.h>
 #include <grpcpp/security/server_credentials.h>
@@ -128,9 +130,9 @@ void Chunkserver::register_handlers() {
 
   agrpc::register_awaitable_rpc_handler<ReadChunkRPC>(
       *data_grpc_context_, chunkserver_service_,
-      [self = shared_from_this()](ReadChunkRPC &rpc,
-                                  gfs_chunkserver::ReadChunkRequest &request)
-          -> asio::awaitable<void> {
+      [self = shared_from_this()](
+          ReadChunkRPC &rpc,
+          gfs_chunkserver::ReadChunkRequest &request) -> asio::awaitable<void> {
         co_await self->handle_read_chunk(rpc, request);
       },
       helper::RethrowFirstArg{});
@@ -198,6 +200,90 @@ auto Chunkserver::get_or_create_control_stub(const std::string &endpoint)
     return inserted->second.get();
   }
   return it->second.get();
+}
+
+auto Chunkserver::clone_chunk(std::vector<gfs_master::CloneCommand> to_clone)
+    -> asio::awaitable<void> {
+
+  struct CloneRes {
+    bool ok = false;
+    std::uint64_t chunk_handle{0};
+    std::uint64_t chunk_version{0};
+    std::uint64_t chunk_size{0};
+  };
+
+  using ResultChannel = boost::asio::experimental::concurrent_channel<void(
+      boost::system::error_code, CloneRes)>;
+
+  auto channel = std::make_shared<ResultChannel>(
+      data_io_context_.get_executor(), to_clone.size());
+  for (int i = 0; i < to_clone.size(); i++) {
+    asio::co_spawn(
+        data_io_context_,
+        [clone_cmd = to_clone[i], self = shared_from_this(),
+         channel]() -> asio::awaitable<void> {
+          std::uint64_t chunk_handle = clone_cmd.chunk_handle();
+          std::uint64_t target_version = clone_cmd.target_version();
+          std::string source_endpoint = clone_cmd.source_endpoint();
+          gfs_chunkserver::ReadChunkRequest request;
+
+          request.set_chunk_handle(chunk_handle);
+          request.set_chunk_version(target_version);
+          request.set_length(self->config_.chunk_size_bytes_);
+          request.set_offset(0);
+          auto read_res =
+              co_await self->poll_read_chunk(source_endpoint, request);
+
+          if (!read_res) {
+            co_await channel->async_send(boost::system::error_code{},
+                                         CloneRes{.ok = false});
+            co_return;
+          }
+
+          std::string chunk_data = std::move(read_res.value());
+          const std::uint64_t chunk_size = chunk_data.size();
+
+          auto install_res = co_await asio::co_spawn(
+              self->store_strand_,
+              [self, chunk_handle, chunk_data = std::move(chunk_data),
+               target_version]()
+                  -> asio::awaitable<std::expected<void, StorageError>> {
+                co_return self->chunk_store_.install_cloned_chunk(
+                    chunk_handle, target_version, chunk_data);
+              },
+              asio::use_awaitable);
+          CloneRes clone_res;
+
+          if (install_res) {
+            clone_res.ok = true;
+            clone_res.chunk_handle = chunk_handle;
+            clone_res.chunk_version = target_version;
+            clone_res.chunk_size = chunk_size;
+          } else {
+            clone_res.ok = false;
+          }
+          co_await channel->async_send(boost::system::error_code{}, clone_res);
+        },
+        asio::detached);
+  }
+
+  for (int i = 0; i < to_clone.size(); i++) {
+    auto [e, res] =
+        co_await channel->async_receive(asio::as_tuple(asio::use_awaitable));
+
+    if (!e) {
+      if (res.ok) {
+        gfs_master::ChunkReport report;
+        report.set_chunk_handle(res.chunk_handle);
+        report.set_chunk_version(res.chunk_version);
+        report.set_chunk_size(res.chunk_size);
+        report.set_is_corrupted(false);
+
+        std::lock_guard<std::mutex> lk{pending_reports_mutex_};
+        pending_chunk_reports_.push_back(std::move(report));
+      }
+    }
+  }
 }
 
 } // namespace gfs

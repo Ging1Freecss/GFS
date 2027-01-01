@@ -54,6 +54,18 @@ auto MasterState::ProcessHeartbeat(const gfs_master::HeartbeatRequest &req,
     } else if (c.chunk_version() == it->second.chunk_version_) {
       // just insert, if already there not a issue to use AddReplicaLocked
       AddReplicaLocked(c.chunk_handle(), req.server_id());
+
+      // remove from in_flight_clones_ as target chunkserver
+      // has clone the chunk
+      if (auto cf = in_flight_clones_.find(c.chunk_handle());
+          cf != in_flight_clones_.end() &&
+          cf->second.target_server_id == req.server_id()) {
+        in_flight_clones_.erase(cf);
+        if (auto &s_info = server_map_[req.server_id()];
+            s_info.active_clones_ > 0) {
+          s_info.active_clones_--;
+        }
+      }
     } else if (c.chunk_version() > it->second.chunk_version_) {
 
       // master has stale version, so change the chunk_version also add this in
@@ -65,6 +77,18 @@ auto MasterState::ProcessHeartbeat(const gfs_master::HeartbeatRequest &req,
       if (oplog_.Append(entry).has_value()) {
         it->second.chunk_version_ = c.chunk_version();
         AddReplicaLocked(c.chunk_handle(), req.server_id());
+
+        // remove from in_flight_clones_ as target chunkserver
+        // has clone the chunk
+        if (auto cf = in_flight_clones_.find(c.chunk_handle());
+            cf != in_flight_clones_.end() &&
+            cf->second.target_server_id == req.server_id()) {
+          in_flight_clones_.erase(cf);
+          if (auto &s_info = server_map_[req.server_id()];
+              s_info.active_clones_ > 0) {
+            s_info.active_clones_--;
+          }
+        }
       }
     }
   }
@@ -76,6 +100,15 @@ auto MasterState::ProcessHeartbeat(const gfs_master::HeartbeatRequest &req,
       it->second.lease_expiry_ = now + config_.lease_timeout_;
       reply.add_extended_lease_handles(h);
     }
+  }
+
+  // Deliver any queued clone commands piggybacked on this HeartbeatReply.
+  if (auto s_it = server_map_.find(req.server_id());
+      s_it != server_map_.end() && !s_it->second.pending_clones_.empty()) {
+    for (auto &cmd : s_it->second.pending_clones_) {
+      *reply.add_clone_commands() = std::move(cmd);
+    }
+    s_it->second.pending_clones_.clear();
   }
 
   reply.set_acknowledges(true);
@@ -336,8 +369,12 @@ auto MasterState::PrepareWriteLease(const gfs_master::GetWriteLeaseRequest &req,
       return std::unexpected(error_reply);
     }
 
-    chunk_map_[chunk_handle] = ChunkMetadata{
-        .chunk_handle_ = chunk_handle, .chunk_version_ = 1, .ref_count_ = 1};
+    chunk_map_[chunk_handle] = ChunkMetadata{.chunk_handle_ = chunk_handle,
+                                             .chunk_version_ = 1,
+                                             .ref_count_ = 1,
+                                             .target_replication_factor_ =
+                                                 file_meta.replication_factor_,
+                                             .is_deleted_ = false};
 
     for (const std::string &sid : *replicas_res) {
       /**
@@ -576,6 +613,7 @@ auto MasterState::DeleteFile(std::string_view path,
       !res) {
     return std::unexpected(res.error());
   }
+  RefreshChunkDerivedMetadata();
   return {};
 }
 
@@ -803,7 +841,23 @@ auto MasterState::Recover() -> std::expected<void, gfs_master::MasterStatus> {
   }
 
   oplog_.SetCurrentSeq(seqs_res->empty() ? (base_seq + 1) : seqs_res->back());
+  RefreshChunkDerivedMetadata();
   return {};
+}
+
+void MasterState::RefreshChunkDerivedMetadata() {
+  auto derived = namespace_trie_.CollectChunkDerivedInfo();
+  std::unique_lock<std::mutex> lk{metadata_mutex_};
+  for (auto &[handle, meta] : chunk_map_) {
+    if (auto it = derived.find(handle); it != derived.end()) {
+      if (it->second.target_replication_factor > 0) {
+        meta.target_replication_factor_ = it->second.target_replication_factor;
+      }
+      meta.is_deleted_ = !it->second.has_live_ref;
+    } else {
+      meta.is_deleted_ = true;
+    }
+  }
 }
 
 auto MasterState::ApplyLogEntry(const gfs_master::OpLogEntry &entry)
@@ -952,8 +1006,17 @@ auto MasterState::ApplyLogEntry(const gfs_master::OpLogEntry &entry)
 
     std::vector<std::string> segments = std::move(parse_segment_res.value());
 
-    chunk_map_[chunk_handle] = ChunkMetadata{
-        .chunk_handle_ = chunk_handle, .chunk_version_ = 1, .ref_count_ = 1};
+    auto meta_copy = namespace_trie_.GetFileMetaCopy(segments);
+    const std::uint64_t target_rf = meta_copy.has_value()
+                                        ? meta_copy->replication_factor_
+                                        : config_.replication_factor_;
+
+    chunk_map_[chunk_handle] =
+        ChunkMetadata{.chunk_handle_ = chunk_handle,
+                      .chunk_version_ = 1,
+                      .ref_count_ = 1,
+                      .target_replication_factor_ = target_rf,
+                      .is_deleted_ = false};
 
     next_chunk_handle_ = std::max(next_chunk_handle_, next_chunk_handle);
 
