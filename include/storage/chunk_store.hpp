@@ -118,6 +118,11 @@ public:
                             std::string_view data)
       -> std::expected<void, StorageError>;
 
+  auto
+  copy_chunk_local(chunk_handle_type src_handle, chunk_version_type src_version,
+                   chunk_handle_type dst_handle, chunk_version_type dst_version)
+      -> std::expected<void, StorageError>;
+
   [[nodiscard]] auto list_chunks() const -> std::vector<ChunkSummary>;
 
   auto get_data_file_path(chunk_handle_type chunk_handle)
@@ -559,6 +564,89 @@ inline auto ChunkStore::install_cloned_chunk(chunk_handle_type chunk_handle,
   }
 
   chunks_table_[chunk_handle] = std::move(meta);
+  return {};
+}
+
+inline auto ChunkStore::copy_chunk_local(chunk_handle_type src_handle,
+                                         chunk_version_type src_version,
+                                         chunk_handle_type dst_handle,
+                                         chunk_version_type dst_version)
+    -> std::expected<void, StorageError> {
+  if (src_handle == dst_handle) {
+    return std::unexpected(StorageError::InvalidArgument);
+  }
+
+  auto src_it = chunks_table_.find(src_handle);
+  if (src_it == chunks_table_.end()) {
+    return std::unexpected(StorageError::ChunkNotFound);
+  }
+
+  const ChunkMeta &src_meta = src_it->second;
+  if (src_meta.is_currupted) {
+    return std::unexpected(StorageError::MetaCorrupted);
+  }
+  if (src_meta.chunk_version != src_version) {
+    return std::unexpected(StorageError::StaleVersion);
+  }
+
+  auto dst_it = chunks_table_.find(dst_handle);
+  const bool dst_existed = (dst_it != chunks_table_.end());
+  if (dst_existed && !dst_it->second.is_currupted &&
+      dst_it->second.chunk_version > dst_version) {
+    return std::unexpected(StorageError::StaleVersion);
+  }
+
+  // Copy chunk_<src>.data to a staged chunk_<dst>.data and atomically swap.
+  AtomicFile dst_data_file{get_data_file_path(dst_handle)};
+  if (src_meta.chunk_size > 0) {
+    std::ifstream src_file{get_data_file_path(src_handle), std::ios::binary};
+    if (!src_file.is_open()) {
+      return std::unexpected(StorageError::IoError);
+    }
+
+    std::vector<char> buffer(config_.checksum_block_size_bytes_);
+    std::uint64_t remaining = src_meta.chunk_size;
+    while (remaining > 0) {
+      const std::size_t to_read =
+          std::min<std::uint64_t>(remaining, buffer.size());
+      src_file.read(buffer.data(), static_cast<std::streamsize>(to_read));
+      if (src_file.bad() ||
+          static_cast<std::size_t>(src_file.gcount()) != to_read) {
+        return std::unexpected(StorageError::IoError);
+      }
+
+      dst_data_file.stream().write(buffer.data(),
+                                   static_cast<std::streamsize>(to_read));
+      if (!dst_data_file.stream().good()) {
+        return std::unexpected(StorageError::IoError);
+      }
+      remaining -= to_read;
+    }
+  }
+
+  if (auto commit_res = dst_data_file.commit(); !commit_res) {
+    return commit_res;
+  }
+
+  // Reuse source checksums directly since the copied bytes are identical.
+  ChunkMeta dst_meta;
+  dst_meta.chunk_version = dst_version;
+  dst_meta.chunk_size = src_meta.chunk_size;
+  dst_meta.num_block = src_meta.num_block;
+  dst_meta.check_sums = src_meta.check_sums;
+  dst_meta.is_currupted = false;
+
+  if (auto meta_res = flush_meta(dst_handle, dst_meta); !meta_res) {
+    if (!dst_existed) {
+      std::error_code rm_ec;
+      std::filesystem::remove(get_data_file_path(dst_handle), rm_ec);
+    } else {
+      dst_it->second.is_currupted = true;
+    }
+    return meta_res;
+  }
+
+  chunks_table_[dst_handle] = std::move(dst_meta);
   return {};
 }
 

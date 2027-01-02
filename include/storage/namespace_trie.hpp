@@ -1,6 +1,8 @@
 #pragma once
 
 #include "gfs_master.pb.h"
+#include "paths/path_locks.hpp"
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <expected>
@@ -9,6 +11,7 @@
 #include <optional>
 #include <shared_mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -154,6 +157,9 @@ public:
   /// Permanently removes hidden_name from "/.hidden" and returns all
   /// chunk_handles inside it.
   auto EraseHidden(const std::string &hidden_name)
+      -> std::expected<std::vector<std::uint64_t>, gfs_master::MasterStatus>;
+
+  auto CollectAllChunksFromPath(std::string_view path) const
       -> std::expected<std::vector<std::uint64_t>, gfs_master::MasterStatus>;
 
   /// Exports the entire Trie as pre-order DFS records for atomic checkpointing.
@@ -571,6 +577,29 @@ inline auto NamespaceTrie::EraseHidden(const std::string &hidden_name)
   std::vector<std::uint64_t> chunks;
   CollectChunkHandlesRecursive(it->second.get(), chunks);
   it_hidden->second->children_.erase(it);
+  return chunks;
+}
+
+inline auto NamespaceTrie::CollectAllChunksFromPath(std::string_view path) const
+    -> std::expected<std::vector<std::uint64_t>, gfs_master::MasterStatus> {
+  auto seg_res = ParsePathToSegment(path, false);
+  if (!seg_res || seg_res->empty()) {
+    return std::unexpected(gfs_master::MasterStatus::MASTER_INVALID_PATH);
+  }
+  const auto &segments = *seg_res;
+
+  std::shared_lock<std::shared_mutex> lk{tree_mtx_};
+  auto node_res = WalkToNode(segments, segments.size());
+  if (!node_res) {
+    return std::unexpected(node_res.error());
+  }
+
+  std::vector<std::uint64_t> chunks;
+  CollectChunkHandlesRecursive(node_res.value(), chunks);
+
+  // Deduplicate in case two files inside the subtree share a snapshot chunk.
+  std::sort(chunks.begin(), chunks.end());
+  chunks.erase(std::unique(chunks.begin(), chunks.end()), chunks.end());
   return chunks;
 }
 

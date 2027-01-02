@@ -1,4 +1,6 @@
 #include "master_state.hpp"
+#include "paths/path_locks.hpp"
+#include "storage/chunk_store.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -299,6 +301,62 @@ auto MasterState::GetFileChunks(const gfs_master::GetFileChunksRequest &req)
   }
   reply.set_status(::gfs_master::MasterStatus::MASTER_OK);
   return reply;
+}
+
+auto MasterState::RevokeLeasesForSnapshot(
+    std::string_view src_path, std::chrono::steady_clock::time_point now)
+    -> std::expected<std::vector<RevokeLeaseReturn>, gfs_master::MasterStatus> {
+  auto lock_res = path_lock_manager_->AcquireLock(src_path, false, read_lock);
+  if (!lock_res) {
+    return std::unexpected(ToMasterStatus(lock_res.error()));
+  }
+
+  auto res_chunks_array = namespace_trie_.CollectAllChunksFromPath(src_path);
+  if (!res_chunks_array) {
+    return std::unexpected(res_chunks_array.error());
+  }
+
+  auto chunks_array = std::move(res_chunks_array.value());
+  std::vector<RevokeLeaseReturn> revoke_leases;
+  for (auto chunk_handle : chunks_array) {
+    std::unique_lock<std::mutex> lk{metadata_mutex_};
+    auto chunk_it = chunk_map_.find(chunk_handle);
+    if (chunk_it == chunk_map_.end()) {
+      continue;
+    }
+
+    ChunkMetadata &meta = chunk_it->second;
+    if (meta.lease_holder_.empty() || now >= meta.lease_expiry_) {
+      continue;
+    }
+
+    const std::uint64_t next_version = meta.chunk_version_ + 1;
+    gfs_master::OpLogEntry entry;
+    entry.mutable_set_chunk_version()->set_chunk_handle(meta.chunk_handle_);
+    entry.mutable_set_chunk_version()->set_new_version(next_version);
+
+    if (auto append_res = oplog_.Append(entry); !append_res) {
+      return std::unexpected(ToMasterStatus(append_res.error()));
+    }
+
+    meta.lease_holder_.clear();
+    meta.lease_expiry_ = {};
+    meta.chunk_version_ = next_version;
+
+    RevokeLeaseReturn e;
+    e.chunk_handle = meta.chunk_handle_;
+    e.new_version = meta.chunk_version_;
+    for (const std::string &sid : meta.replicas_) {
+      if (auto s_it = server_map_.find(sid);
+          s_it != server_map_.end() && s_it->second.is_alive_) {
+        e.endpoints.push_back(s_it->second.endpoint_);
+      }
+    }
+
+    revoke_leases.push_back(std::move(e));
+  }
+
+  return revoke_leases;
 }
 
 auto MasterState::PrepareWriteLease(const gfs_master::GetWriteLeaseRequest &req,

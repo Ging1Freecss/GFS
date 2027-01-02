@@ -562,9 +562,8 @@ auto Chunkserver::handle_commit_record_append(
     co_return;
   }
 
-  const bool is_pad =
-      (commit_reply.status() ==
-       gfs_chunkserver::MutationStatus::CHUNK_FULL_RETRY_NEXT);
+  const bool is_pad = (commit_reply.status() ==
+                       gfs_chunkserver::MutationStatus::CHUNK_FULL_RETRY_NEXT);
   const gfs_chunkserver::MutationOpType mutation_op =
       is_pad ? gfs_chunkserver::MutationOpType::OP_PAD_TO_MAX
              : gfs_chunkserver::MutationOpType::OP_APPEND_AT_OFFSET;
@@ -639,10 +638,10 @@ auto Chunkserver::handle_commit_record_append(
     }
   }
 
-  std::cout << "[Chunk " << server_id_ << "] Step 7: CommitRecordAppend handle="
-            << request.chunk_handle() << " v=" << request.chunk_version()
-            << " serial=" << serial_num << " off=" << offset
-            << " -> FINAL="
+  std::cout << "[Chunk " << server_id_
+            << "] Step 7: CommitRecordAppend handle=" << request.chunk_handle()
+            << " v=" << request.chunk_version() << " serial=" << serial_num
+            << " off=" << offset << " -> FINAL="
             << gfs_chunkserver::MutationStatus_Name(reply.status()) << "\n";
   co_await rpc.finish(reply, grpc::Status::OK);
 }
@@ -1158,6 +1157,90 @@ auto Chunkserver::handle_read_chunk(ReadChunkRPC &rpc,
 
   co_await rpc.finish(grpc::Status::OK);
   co_return;
+}
+
+auto Chunkserver::handle_copy_chunk_local(
+    CopyChunkLocalRPC &rpc, gfs_chunkserver::CopyChunkLocalRequest &request)
+    -> asio::awaitable<void> {
+  gfs_chunkserver::CopyChunkLocalReply reply;
+
+  auto src_handle = request.src_handle();
+  auto src_version = request.src_version();
+  auto dst_handle = request.dst_handle();
+  auto dst_version = request.dst_version();
+  bool is_primary = request.is_primary();
+  auto lease_ttl_ms = request.lease_ttl_ms();
+
+  auto clone_res = co_await asio::co_spawn(
+      store_strand_,
+      [src_handle, src_version, dst_handle, dst_version,
+       self = shared_from_this()]()
+          -> asio::awaitable<std::expected<void, StorageError>> {
+        co_return self->chunk_store_.copy_chunk_local(src_handle, src_version,
+                                                      dst_handle, dst_version);
+      },
+      asio::use_awaitable);
+
+  if (!clone_res) {
+    reply.set_status(to_mutation_status(clone_res.error()));
+    reply.set_error_message(std::string{to_string(clone_res.error())});
+    co_await rpc.finish(reply, grpc::Status::OK);
+    co_return;
+  }
+
+  if (is_primary) {
+    auto now = std::chrono::steady_clock::now();
+    active_leases_[dst_handle] = ActiveLease{
+        dst_version, now + std::chrono::milliseconds{lease_ttl_ms}, false};
+  } else {
+    active_leases_.erase(dst_handle);
+  }
+
+  auto fail_pending = [](ChunkMutationState &state) {
+    if (auto *sec = std::get_if<SecondaryMutationStatus>(&state);
+        sec != nullptr) {
+      for (auto &[_, pm] : sec->pending) {
+        pm.done_ch->try_send(boost::system::error_code{},
+                             gfs_chunkserver::MutationStatus::STALE_VERSION);
+        pm.done_ch->close();
+      }
+      sec->pending.clear();
+    }
+  };
+
+  auto &state_ptr = chunk_states_[dst_handle];
+  if (!state_ptr) {
+    if (is_primary) {
+      state_ptr = std::make_shared<ChunkMutationState>(
+          PrimaryMutationstatus{dst_version});
+    } else {
+      state_ptr = std::make_shared<ChunkMutationState>(
+          SecondaryMutationStatus{dst_version});
+    }
+  } else if (is_primary) {
+    if (!std::holds_alternative<PrimaryMutationstatus>(*state_ptr) ||
+        std::get<PrimaryMutationstatus>(*state_ptr).chunk_version !=
+            dst_version) {
+      fail_pending(*state_ptr);
+      state_ptr = std::make_shared<ChunkMutationState>(
+          PrimaryMutationstatus{dst_version});
+    }
+  } else {
+    if (!std::holds_alternative<SecondaryMutationStatus>(*state_ptr) ||
+        std::get<SecondaryMutationStatus>(*state_ptr).chunk_version !=
+            dst_version) {
+      fail_pending(*state_ptr);
+      state_ptr = std::make_shared<ChunkMutationState>(
+          SecondaryMutationStatus{dst_version});
+    }
+  }
+
+  reply.set_status(gfs_chunkserver::MutationStatus::MUTATION_OK);
+  std::cout << "[Chunk " << server_id_ << "] CopyChunkLocal src=" << src_handle
+            << "(v=" << src_version << ") -> dst=" << dst_handle
+            << "(v=" << dst_version << ") role="
+            << (is_primary ? "PRIMARY" : "SECONDARY") << "\n";
+  co_await rpc.finish(reply, grpc::Status::OK);
 }
 
 } // namespace gfs

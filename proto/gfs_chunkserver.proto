@@ -168,6 +168,20 @@ message UpdateChunkVersionReply {
   string error_message = 2;
 }
 
+message CopyChunkLocalRequest {
+  uint64 src_handle = 1;
+  uint64 src_version = 2;
+  uint64 dst_handle = 3;
+  uint64 dst_version = 4;
+  bool is_primary = 5;
+  int64 lease_ttl_ms = 6;
+}
+
+message CopyChunkLocalReply {
+  MutationStatus status = 1;
+  string error_message = 2;
+}
+
 service ChunkserverService {
   // Data plane (route to data_grpc_context_)
 
@@ -211,4 +225,6 @@ service ChunkserverService {
  */
   rpc UpdateChunkVersion(UpdateChunkVersionRequest)
       returns (UpdateChunkVersionReply);
+
+  rpc CopyChunkLocal(CopyChunkLocalRequest) returns (CopyChunkLocalReply);
 }

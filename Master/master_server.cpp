@@ -346,6 +346,110 @@ auto MasterServer::handle_snapshot(SnapshotRPC &rpc,
     co_return;
   }
 
+  // Step 1: Revoke any active leases on source chunks and bump chunk_version_
+  // before duplicating metadata, so cached-lease writers are fenced.
+  auto revoke_res = co_await asio::co_spawn(
+      thread_pool_,
+      [self = shared_from_this(), src_path = request.src_path()]()
+          -> asio::awaitable<
+              std::expected<std::vector<MasterState::RevokeLeaseReturn>,
+                            gfs_master::MasterStatus>> {
+        co_return self->state_->RevokeLeasesForSnapshot(
+            src_path, std::chrono::steady_clock::now());
+      },
+      asio::use_awaitable);
+
+  if (!revoke_res) {
+    reply.set_status(revoke_res.error());
+    reply.set_error_message("Snapshot lease revocation failed");
+    co_await rpc.finish(reply, grpc::Status::OK);
+    co_return;
+  }
+
+  struct SyncGuard {
+    std::shared_ptr<MasterServer> self;
+    std::uint64_t chunk_handle;
+    std::shared_ptr<SyncChannel> ch;
+    ~SyncGuard() {
+      self->in_flight_syncs_.erase(chunk_handle);
+      ch->close();
+    }
+  };
+
+  // Step 2: Sync bumped chunk_version (is_primary=false) to all live replicas.
+  auto ex = co_await asio::this_coro::executor;
+  for (const auto &revoked : *revoke_res) {
+    while (true) {
+      auto it = in_flight_syncs_.find(revoked.chunk_handle);
+      if (it == in_flight_syncs_.end()) {
+        break;
+      }
+      auto waiter = it->second;
+      co_await waiter->async_receive(asio::as_tuple(asio::use_awaitable));
+    }
+
+    if (revoked.endpoints.empty()) {
+      continue;
+    }
+
+    auto sync_ch = std::make_shared<SyncChannel>(ex, 0);
+    in_flight_syncs_[revoked.chunk_handle] = sync_ch;
+    SyncGuard guard{shared_from_this(), revoked.chunk_handle, sync_ch};
+
+    using ResultChannel = asio::experimental::concurrent_channel<void(
+        boost::system::error_code, std::pair<std::string, bool>)>;
+    auto result_ch =
+        std::make_shared<ResultChannel>(ex, revoked.endpoints.size());
+
+    for (const std::string &ep : revoked.endpoints) {
+      asio::co_spawn(
+          ex,
+          [self = shared_from_this(), ep, handle = revoked.chunk_handle,
+           new_version = revoked.new_version,
+           result_ch]() -> asio::awaitable<void> {
+            gfs_chunkserver::ChunkserverService::Stub *stub =
+                self->get_or_create_stub(ep);
+            gfs_chunkserver::UpdateChunkVersionRequest ureq;
+            ureq.set_chunk_handle(handle);
+            ureq.set_new_version(new_version);
+            ureq.set_create_if_missing(false);
+            ureq.set_is_primary(false);
+            ureq.set_lease_ttl_ms(0);
+
+            auto ures = co_await self->fetch_update_version(ureq, stub);
+            const bool ok =
+                ures.has_value() &&
+                ures->status() == gfs_chunkserver::MutationStatus::MUTATION_OK;
+            result_ch->try_send(boost::system::error_code{},
+                                std::make_pair(ep, ok));
+          },
+          asio::detached);
+    }
+
+    std::vector<std::string> failed_eps;
+    for (std::size_t i = 0; i < revoked.endpoints.size(); ++i) {
+      auto [ec, item] =
+          co_await result_ch->async_receive(asio::as_tuple(asio::use_awaitable));
+      if (!ec && !item.second) {
+        failed_eps.push_back(std::move(item.first));
+      }
+    }
+
+    if (!failed_eps.empty()) {
+      co_await asio::co_spawn(
+          thread_pool_,
+          [self = shared_from_this(), handle = revoked.chunk_handle,
+           failed = std::move(failed_eps)]() -> asio::awaitable<void> {
+            for (const std::string &ep : failed) {
+              self->state_->RemoveReplicaByEndpoint(handle, ep);
+            }
+            co_return;
+          },
+          asio::use_awaitable);
+    }
+  }
+
+  // Step 3: Duplicate namespace metadata and bump ref_count_.
   auto res = co_await asio::co_spawn(
       thread_pool_,
       [self = shared_from_this(), src_path = request.src_path(),

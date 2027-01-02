@@ -136,6 +136,16 @@ void Chunkserver::register_handlers() {
         co_await self->handle_read_chunk(rpc, request);
       },
       helper::RethrowFirstArg{});
+
+  agrpc::register_awaitable_rpc_handler<CopyChunkLocalRPC>(
+      *control_grpc_context_, chunkserver_service_,
+      [self = shared_from_this()](
+          CopyChunkLocalRPC &rpc,
+          gfs_chunkserver::CopyChunkLocalRequest &request)
+          -> asio::awaitable<void> {
+        co_await self->handle_copy_chunk_local(rpc, request);
+      },
+      helper::RethrowFirstArg{});
 }
 
 void Chunkserver::run() {

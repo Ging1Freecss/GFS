@@ -66,6 +66,10 @@ public:
   using ReadChunkRPC = agrpc::ServerRPC<
       &gfs_chunkserver::ChunkserverService::AsyncService::RequestReadChunk>;
 
+  using CopyChunkLocalRPC =
+      agrpc::ServerRPC<&gfs_chunkserver::ChunkserverService::AsyncService::
+                           RequestCopyChunkLocal>;
+
 private:
   struct Passkey {
     explicit Passkey() = default;
@@ -146,6 +150,10 @@ public:
 
   auto handle_read_chunk(ReadChunkRPC &rpc,
                          gfs_chunkserver::ReadChunkRequest &request)
+      -> asio::awaitable<void>;
+
+  auto handle_copy_chunk_local(CopyChunkLocalRPC &rpc,
+                               gfs_chunkserver::CopyChunkLocalRequest &request)
       -> asio::awaitable<void>;
 
   auto drain_pending_mutations(std::uint64_t chunk_handle,

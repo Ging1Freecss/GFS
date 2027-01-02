@@ -196,6 +196,17 @@ public:
   auto Recover() -> std::expected<void, gfs_master::MasterStatus>;
   auto ApplyLogEntry(const gfs_master::OpLogEntry &entry)
       -> std::expected<void, gfs_master::MasterStatus>;
+
+  struct RevokeLeaseReturn {
+    std::uint64_t chunk_handle;
+    std::uint64_t new_version;
+    std::vector<std::string> endpoints;
+  };
+  auto RevokeLeasesForSnapshot(std::string_view src_path,
+                               std::chrono::steady_clock::time_point now =
+                                   std::chrono::steady_clock::now())
+      -> std::expected<std::vector<RevokeLeaseReturn>,
+                       gfs_master::MasterStatus>;
 };
 
 } // namespace gfs

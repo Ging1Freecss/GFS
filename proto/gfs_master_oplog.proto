@@ -41,6 +41,14 @@ message SetChunkVersionOp {
   uint64 new_version = 2;
 }
 
+message ReplaceChunkOp {
+  string file_path = 1;
+  uint64 chunk_index = 2;
+  uint64 old_handle = 3;
+  uint64 new_handle = 4;
+  uint64 next_chunk_handle = 5;
+}
+
 message OpLogEntry {
   oneof op {
     MkdirOp mkdir = 1;
@@ -50,6 +58,7 @@ message OpLogEntry {
     SnapshotOp snapshot = 5;
     AllocateChunkOp allocate_chunk = 6;
     SetChunkVersionOp set_chunk_version = 7;
+    ReplaceChunkOp replace_chunk = 8;
   }
 }
 
