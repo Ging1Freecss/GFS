@@ -284,23 +284,15 @@ void MasterState::ScheduleReReplication(
       if (!best_target) {
         best_target = &info;
         best_distinct_rack = distinct_rack;
-        continue;
-      }
-
-      if (distinct_rack != best_distinct_rack) {
-        if (distinct_rack) {
-          best_target = &info;
-          best_distinct_rack = true;
-        }
-        continue;
-      }
-
-      if (info.active_clones_ != best_target->active_clones_) {
-        if (info.active_clones_ < best_target->active_clones_) {
-          best_target = &info;
-        }
-      } else if (info.disk_free_bytes_ > best_target->disk_free_bytes_) {
+      } else if (distinct_rack && !best_distinct_rack) {
         best_target = &info;
+        best_distinct_rack = true;
+      } else if (distinct_rack == best_distinct_rack) {
+        if (info.active_clones_ < best_target->active_clones_ ||
+            (info.active_clones_ == best_target->active_clones_ &&
+             info.disk_free_bytes_ > best_target->disk_free_bytes_)) {
+          best_target = &info;
+        }
       }
     }
 
