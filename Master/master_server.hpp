@@ -68,6 +68,9 @@ private:
   auto sync_version_to_replicas(const gfs_master::GetWriteLeaseReply &reply,
                                 bool create_if_missing)
       -> asio::awaitable<std::optional<SyncSummary>>;
+  auto copy_chunk_on_replicas(
+      const MasterState::PrepareWriteLeaseResult &result)
+      -> asio::awaitable<std::optional<SyncSummary>>;
 
 public:
   static auto
@@ -121,6 +124,11 @@ public:
                             gfs_chunkserver::ChunkserverService::Stub *stub)
       -> asio::awaitable<std::expected<gfs_chunkserver::UpdateChunkVersionReply,
                                        grpc::Status>>;
+
+  auto fetch_copy_chunk_local(gfs_chunkserver::CopyChunkLocalRequest &request,
+                              gfs_chunkserver::ChunkserverService::Stub *stub)
+      -> asio::awaitable<
+          std::expected<gfs_chunkserver::CopyChunkLocalReply, grpc::Status>>;
 
   auto handle_get_write_lease(GetWriteLeaseRPC &rpc,
                               gfs_master::GetWriteLeaseRequest &request)
@@ -184,6 +192,13 @@ private:
   // key = chunk_handle (accessed on control context)
   std::unordered_map<std::uint64_t, std::shared_ptr<SyncChannel>>
       in_flight_syncs_;
+
+  // Async non-blocking snapshot gate (key = normalized src_path, accessed on
+  // control context only). Prevents GetWriteLease from granting a new lease
+  // between RevokeLeasesForSnapshot and Snapshot without holding a blocking
+  // thread_pool_ mutex across co_await.
+  std::unordered_map<std::string, std::shared_ptr<SyncChannel>>
+      in_flight_snapshots_;
 
   // master state
   std::shared_ptr<MasterState> state_;

@@ -169,6 +169,11 @@ public:
   auto RebuildFromDfs(const std::vector<CheckpointTrieNodeRecord> &records)
       -> std::expected<void, gfs_master::MasterStatus>;
 
+  auto ReplaceChunkHandle(const std::vector<std::string> &segments,
+                          std::uint64_t chunk_index,
+                          std::uint64_t expected_old_handle,
+                          std::uint64_t new_handle)
+      -> std::expected<void, gfs_master::MasterStatus>;
   //
   using OpLogFunc = std::function<std::expected<void, gfs_master::MasterStatus>(
       const std::vector<CheckpointTrieNodeRecord> &)>;
@@ -744,5 +749,33 @@ inline auto NamespaceTrie::CollectChunkDerivedInfo() const
     CollectChunkDerivedInfoRecursive(root_.get(), false, out);
   }
   return out;
+}
+
+inline auto NamespaceTrie::ReplaceChunkHandle(
+    const std::vector<std::string> &segments, std::uint64_t chunk_index,
+    std::uint64_t expected_old_handle, std::uint64_t new_handle)
+    -> std::expected<void, gfs_master::MasterStatus> {
+  std::unique_lock<std::shared_mutex> lk{tree_mtx_};
+
+  std::expected<TrieNode *, gfs_master::MasterStatus> node_res =
+      WalkToNode(segments, segments.size());
+
+  if (!node_res) {
+    return std::unexpected(node_res.error());
+  }
+
+  TrieNode *node = node_res.value();
+
+  if (node->is_directory_ || !node->file_meta_.has_value()) {
+    return std::unexpected(gfs_master::MasterStatus::MASTER_INVALID_PATH);
+  }
+
+  if (chunk_index < node->file_meta_->chunk_handles_.size() &&
+      node->file_meta_->chunk_handles_[chunk_index] == expected_old_handle) {
+    node->file_meta_->chunk_handles_[chunk_index] = new_handle;
+    return {};
+  }
+
+  return std::unexpected(gfs_master::MasterStatus::MASTER_INTERNAL_ERROR);
 }
 } // namespace gfs

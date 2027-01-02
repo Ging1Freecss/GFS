@@ -155,6 +155,16 @@ public:
     gfs_master::GetWriteLeaseReply reply;
     bool needs_version_sync{false};
     bool chunk_newly_allocated{false};
+
+    // Populated when needs_cow == true (chunk_meta.ref_count_ > 1).
+    bool needs_cow{false};
+    std::uint64_t src_handle{0};
+    std::uint64_t src_version{0};
+    std::uint64_t dst_handle{0};
+    std::uint64_t dst_version{1};
+    std::string primary_endpoint;
+    std::vector<std::string> secondary_endpoints;
+    std::int64_t lease_ttl_ms{0};
   };
 
   /*Resolves or allocates the chunk at req.chunk_index() and grants a Primary
@@ -206,6 +216,22 @@ public:
                                std::chrono::steady_clock::time_point now =
                                    std::chrono::steady_clock::now())
       -> std::expected<std::vector<RevokeLeaseReturn>,
+                       gfs_master::MasterStatus>;
+
+  struct CowCommitRequest {
+    std::string path;
+    std::uint64_t chunk_index{0};
+    std::uint64_t old_handle{0};
+    std::uint64_t new_handle{0};
+    std::uint64_t dst_version{1};
+    std::string primary_endpoint;
+    std::vector<std::string> healthy_endpoints; // Primary + healthy Secondaries
+  };
+
+  auto CommitCowChunk(const CowCommitRequest &req,
+                      std::chrono::steady_clock::time_point now =
+                          std::chrono::steady_clock::now())
+      -> std::expected<gfs_master::GetWriteLeaseReply,
                        gfs_master::MasterStatus>;
 };
 

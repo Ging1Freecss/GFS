@@ -335,6 +335,25 @@ auto MasterServer::handle_delete_file(DeleteFileRPC &rpc,
   co_await rpc.finish(reply, grpc::Status::OK);
 }
 
+namespace {
+auto normalize_gate_path(std::string_view p) -> std::string {
+  while (p.size() > 1 && p.back() == '/') {
+    p.remove_suffix(1);
+  }
+  return std::string{p};
+}
+
+auto gate_paths_overlap(std::string_view a, std::string_view b) -> bool {
+  if (a == "/" || b == "/" || a == b) {
+    return true;
+  }
+  if (a.size() < b.size()) {
+    return b.starts_with(a) && b[a.size()] == '/';
+  }
+  return a.starts_with(b) && a[b.size()] == '/';
+}
+} // namespace
+
 auto MasterServer::handle_snapshot(SnapshotRPC &rpc,
                                    gfs_master::SnapshotRequest &request)
     -> asio::awaitable<void> {
@@ -346,7 +365,41 @@ auto MasterServer::handle_snapshot(SnapshotRPC &rpc,
     co_return;
   }
 
-  // Step 1: Revoke any active leases on source chunks and bump chunk_version_
+  auto ex = co_await asio::this_coro::executor;
+  const std::string gate_path = normalize_gate_path(request.src_path());
+
+  // Non-blocking async gate held across Steps 1-3 so no GetWriteLease (on
+  // leased or unleased chunks) or overlapping Snapshot can slip between
+  // RevokeLeasesForSnapshot and state_->Snapshot().
+  while (true) {
+    std::shared_ptr<SyncChannel> waiter;
+    for (const auto &[active_path, ch] : in_flight_snapshots_) {
+      if (gate_paths_overlap(gate_path, active_path)) {
+        waiter = ch;
+        break;
+      }
+    }
+    if (!waiter) {
+      break;
+    }
+    co_await waiter->async_receive(asio::as_tuple(asio::use_awaitable));
+  }
+
+  struct SnapshotGateGuard {
+    std::shared_ptr<MasterServer> self;
+    std::string path;
+    std::shared_ptr<SyncChannel> ch;
+    ~SnapshotGateGuard() {
+      self->in_flight_snapshots_.erase(path);
+      ch->close();
+    }
+  };
+
+  auto gate_ch = std::make_shared<SyncChannel>(ex, 0);
+  in_flight_snapshots_[gate_path] = gate_ch;
+  SnapshotGateGuard gate_guard{shared_from_this(), gate_path, gate_ch};
+
+  // Revoke any active leases on source chunks and bump chunk_version_
   // before duplicating metadata, so cached-lease writers are fenced.
   auto revoke_res = co_await asio::co_spawn(
       thread_pool_,
@@ -376,8 +429,7 @@ auto MasterServer::handle_snapshot(SnapshotRPC &rpc,
     }
   };
 
-  // Step 2: Sync bumped chunk_version (is_primary=false) to all live replicas.
-  auto ex = co_await asio::this_coro::executor;
+  // Sync bumped chunk_version (is_primary=false) to all live replicas.
   for (const auto &revoked : *revoke_res) {
     while (true) {
       auto it = in_flight_syncs_.find(revoked.chunk_handle);
@@ -428,8 +480,8 @@ auto MasterServer::handle_snapshot(SnapshotRPC &rpc,
 
     std::vector<std::string> failed_eps;
     for (std::size_t i = 0; i < revoked.endpoints.size(); ++i) {
-      auto [ec, item] =
-          co_await result_ch->async_receive(asio::as_tuple(asio::use_awaitable));
+      auto [ec, item] = co_await result_ch->async_receive(
+          asio::as_tuple(asio::use_awaitable));
       if (!ec && !item.second) {
         failed_eps.push_back(std::move(item.first));
       }
@@ -582,6 +634,79 @@ auto MasterServer::sync_version_to_replicas(
   co_return summary;
 }
 
+auto MasterServer::copy_chunk_on_replicas(
+    const MasterState::PrepareWriteLeaseResult &result)
+    -> asio::awaitable<std::optional<SyncSummary>> {
+  std::vector<std::string> targets;
+  targets.reserve(1 + result.secondary_endpoints.size());
+  targets.push_back(result.primary_endpoint);
+  targets.insert(targets.end(), result.secondary_endpoints.begin(),
+                 result.secondary_endpoints.end());
+
+  auto ex = co_await asio::this_coro::executor;
+  // {endpoint, is_primary, ok}
+  using ResultChannel = asio::experimental::concurrent_channel<void(
+      boost::system::error_code, std::tuple<std::string, bool, bool>)>;
+  auto result_channel = std::make_shared<ResultChannel>(ex, targets.size());
+
+  const std::uint64_t src_handle = result.src_handle;
+  const std::uint64_t src_version = result.src_version;
+  const std::uint64_t dst_handle = result.dst_handle;
+  const std::uint64_t dst_version = result.dst_version;
+  const std::string primary_ep = result.primary_endpoint;
+  const std::int64_t lease_ttl_ms = result.lease_ttl_ms;
+
+  for (const std::string &target : targets) {
+    asio::co_spawn(
+        ex,
+        [self = shared_from_this(), target, src_handle, src_version, dst_handle,
+         dst_version, primary_ep, lease_ttl_ms,
+         result_channel]() -> asio::awaitable<void> {
+          gfs_chunkserver::ChunkserverService::Stub *stub =
+              self->get_or_create_stub(target);
+
+          const bool is_primary = (target == primary_ep);
+
+          gfs_chunkserver::CopyChunkLocalRequest creq;
+          creq.set_src_handle(src_handle);
+          creq.set_src_version(src_version);
+          creq.set_dst_handle(dst_handle);
+          creq.set_dst_version(dst_version);
+          creq.set_is_primary(is_primary);
+          creq.set_lease_ttl_ms(is_primary ? lease_ttl_ms : 0);
+
+          auto cres = co_await self->fetch_copy_chunk_local(creq, stub);
+          const bool ok =
+              cres.has_value() &&
+              cres->status() == gfs_chunkserver::MutationStatus::MUTATION_OK;
+
+          result_channel->try_send(boost::system::error_code{},
+                                   std::make_tuple(target, is_primary, ok));
+        },
+        asio::detached);
+  }
+
+  SyncSummary summary;
+  for (std::size_t i = 0; i < targets.size(); i++) {
+    auto [ec, res] = co_await result_channel->async_receive(
+        asio::as_tuple(asio::use_awaitable));
+    if (ec) {
+      co_return std::nullopt;
+    }
+
+    const auto &[endpoint, is_primary, ok] = res;
+    if (is_primary) {
+      summary.is_primary_ok = ok;
+    } else if (ok) {
+      summary.healthy_secondaries.push_back(endpoint);
+    } else {
+      summary.failed_secondaries.push_back(endpoint);
+    }
+  }
+
+  co_return summary;
+}
+
 auto MasterServer::fetch_update_version(
     gfs_chunkserver::UpdateChunkVersionRequest &request,
     gfs_chunkserver::ChunkserverService::Stub *stub)
@@ -605,11 +730,49 @@ auto MasterServer::fetch_update_version(
   co_return reply;
 }
 
+auto MasterServer::fetch_copy_chunk_local(
+    gfs_chunkserver::CopyChunkLocalRequest &request,
+    gfs_chunkserver::ChunkserverService::Stub *stub)
+    -> asio::awaitable<
+        std::expected<gfs_chunkserver::CopyChunkLocalReply, grpc::Status>> {
+  using RPC = agrpc::ClientRPC<&gfs_chunkserver::ChunkserverService::Stub::
+                                   PrepareAsyncCopyChunkLocal>;
+  grpc::ClientContext client_context;
+  client_context.set_deadline(std::chrono::system_clock::now() +
+                              std::chrono::seconds(10));
+
+  gfs_chunkserver::CopyChunkLocalReply reply;
+  grpc::Status status = co_await RPC::request(*control_grpc_context_, *stub,
+                                              client_context, request, reply);
+
+  if (!status.ok()) {
+    co_return std::unexpected(status);
+  }
+
+  co_return reply;
+}
+
 auto MasterServer::handle_get_write_lease(
     GetWriteLeaseRPC &rpc, gfs_master::GetWriteLeaseRequest &request)
     -> asio::awaitable<void> {
+  const std::string gate_path = normalize_gate_path(request.path());
 
   while (true) {
+    // Wait (non-blocking) if a Snapshot is currently in progress covering this
+    // path, so we never grant a lease between lease revocation and ref_count
+    // increment.
+    std::shared_ptr<SyncChannel> snap_waiter;
+    for (const auto &[active_path, ch] : in_flight_snapshots_) {
+      if (gate_paths_overlap(gate_path, active_path)) {
+        snap_waiter = ch;
+        break;
+      }
+    }
+    if (snap_waiter) {
+      co_await snap_waiter->async_receive(asio::as_tuple(asio::use_awaitable));
+      continue;
+    }
+
     auto res = co_await asio::co_spawn(
         thread_pool_,
         [self = shared_from_this(), req = request]()
@@ -627,6 +790,96 @@ auto MasterServer::handle_get_write_lease(
     }
 
     MasterState::PrepareWriteLeaseResult &result = res.value();
+
+    // RAII guard ensures handle is erased and all waiters are woken on exit.
+    struct SyncGuard {
+      std::shared_ptr<MasterServer> self;
+      std::uint64_t chunk_handle;
+      std::shared_ptr<SyncChannel> ch;
+      ~SyncGuard() {
+        self->in_flight_syncs_.erase(chunk_handle);
+        ch->close();
+      }
+    };
+
+    // Copy-on-Write path: chunk is shared by a snapshot (ref_count_ > 1).
+    if (result.needs_cow) {
+      const std::uint64_t src_handle = result.src_handle;
+      if (auto it = in_flight_syncs_.find(src_handle);
+          it != in_flight_syncs_.end()) {
+        auto waiter = it->second;
+        co_await waiter->async_receive(asio::as_tuple(asio::use_awaitable));
+        continue;
+      }
+
+      auto ex = co_await asio::this_coro::executor;
+      auto ch = std::make_shared<SyncChannel>(ex, 0);
+      in_flight_syncs_[src_handle] = ch;
+      SyncGuard guard{shared_from_this(), src_handle, ch};
+
+      std::cout << "[Master] CoW clone path=" << request.path()
+                << " chunk_idx=" << request.chunk_index()
+                << " src=" << src_handle << "(v=" << result.src_version
+                << ") -> dst=" << result.dst_handle
+                << "(v=" << result.dst_version
+                << ") primary=" << result.primary_endpoint
+                << " replicas=" << (1 + result.secondary_endpoints.size())
+                << "\n";
+
+      auto copy_summary = co_await copy_chunk_on_replicas(result);
+      if (!copy_summary || !copy_summary->is_primary_ok) {
+        gfs_master::GetWriteLeaseReply err_reply;
+        err_reply.set_status(gfs_master::MasterStatus::MASTER_NO_CHUNKSERVERS);
+        err_reply.set_error_message("CoW CopyChunkLocal failed on primary");
+        co_await rpc.finish(err_reply, grpc::Status::OK);
+        co_return;
+      }
+
+      std::vector<std::string> healthy_endpoints;
+      healthy_endpoints.reserve(1 + copy_summary->healthy_secondaries.size());
+      healthy_endpoints.push_back(result.primary_endpoint);
+      healthy_endpoints.insert(healthy_endpoints.end(),
+                               copy_summary->healthy_secondaries.begin(),
+                               copy_summary->healthy_secondaries.end());
+
+      MasterState::CowCommitRequest commit_req{
+          .path = request.path(),
+          .chunk_index = request.chunk_index(),
+          .old_handle = src_handle,
+          .new_handle = result.dst_handle,
+          .dst_version = result.dst_version,
+          .primary_endpoint = result.primary_endpoint,
+          .healthy_endpoints = std::move(healthy_endpoints)};
+
+      auto commit_res = co_await asio::co_spawn(
+          thread_pool_,
+          [self = shared_from_this(), req = std::move(commit_req)]()
+              -> asio::awaitable<std::expected<gfs_master::GetWriteLeaseReply,
+                                               gfs_master::MasterStatus>> {
+            co_return self->state_->CommitCowChunk(
+                req, std::chrono::steady_clock::now());
+          },
+          asio::use_awaitable);
+
+      if (!commit_res) {
+        gfs_master::GetWriteLeaseReply err_reply;
+        err_reply.set_status(commit_res.error());
+        err_reply.set_error_message("CommitCowChunk failed");
+        co_await rpc.finish(err_reply, grpc::Status::OK);
+        co_return;
+      }
+
+      std::cout << "[Master] CoW commit OK path=" << request.path()
+                << " chunk_idx=" << request.chunk_index()
+                << " dst=" << commit_res->chunk_handle()
+                << " v=" << commit_res->chunk_version()
+                << " primary=" << commit_res->primary_endpoint()
+                << " healthy_secondaries="
+                << commit_res->secondary_endpoint_size() << "\n";
+      co_await rpc.finish(*commit_res, grpc::Status::OK);
+      co_return;
+    }
+
     const std::uint64_t handle = result.reply.chunk_handle();
 
     // Wait for any in-flight UpdateChunkVersion fan-out on this chunk, then
@@ -658,17 +911,6 @@ auto MasterServer::handle_get_write_lease(
               << " new_chunk="
               << (result.chunk_newly_allocated ? "true" : "false")
               << " -> syncing version to replicas\n";
-
-    // RAII guard ensures handle is erased and all waiters are woken on exit.
-    struct SyncGuard {
-      std::shared_ptr<MasterServer> self;
-      std::uint64_t chunk_handle;
-      std::shared_ptr<SyncChannel> ch;
-      ~SyncGuard() {
-        self->in_flight_syncs_.erase(chunk_handle);
-        ch->close();
-      }
-    };
 
     auto ex = co_await asio::this_coro::executor;
     auto ch = std::make_shared<SyncChannel>(ex, 0);
