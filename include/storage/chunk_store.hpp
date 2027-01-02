@@ -671,12 +671,21 @@ inline auto ChunkStore::pad_zeros_internal(ChunkMeta &meta,
   if (target_size <= meta.chunk_size)
     return {};
 
-  std::size_t nullCount =
-      target_size - meta.chunk_size; // Number of dummy null bytes (1 KB)
-  std::vector<char> nulls(nullCount, '\0');
+  static constexpr std::size_t kZeroBufferBytes = 64 * 1024;
+  static const std::string kZeroBuffer(kZeroBufferBytes, '\0');
 
-  return append_internal(meta, chunk_handle,
-                         std::string_view{nulls.data(), nullCount});
+  std::uint64_t remaining = target_size - meta.chunk_size;
+  while (remaining > 0) {
+    const std::size_t slice_len =
+        static_cast<std::size_t>(std::min<std::uint64_t>(remaining, kZeroBufferBytes));
+    if (auto res = append_internal(
+            meta, chunk_handle, std::string_view{kZeroBuffer.data(), slice_len});
+        !res) {
+      return res;
+    }
+    remaining -= slice_len;
+  }
+  return {};
 }
 
 inline auto ChunkStore::append_internal(ChunkMeta &meta,

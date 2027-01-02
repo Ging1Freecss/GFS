@@ -179,20 +179,20 @@ void MasterServer::run_watchdog() {
     if (gc_interval_ > std::chrono::milliseconds(0) &&
         (now - last_gc_time_) >= gc_interval_ &&
         !gc_in_flight_.exchange(true)) {
-      gc_in_flight_.store(false);
       last_gc_time_ = now;
       asio::co_spawn(
           thread_pool_,
-          [self = shared_from_this(), now]() -> asio::awaitable<void> {
+          [self = shared_from_this()]() -> asio::awaitable<void> {
             auto res = self->state_->GarbageCollectHiddenFiles();
 
             if (!res) {
               std::cerr << "error in garbage collection " << res.error()
                         << std::endl;
-            } else {
+            } else if (res.value() > 0) {
               std::cout << "garbage collected " << res.value() << std::endl;
             }
 
+            self->gc_in_flight_.store(false);
             co_return;
           },
           asio::detached);
@@ -201,13 +201,10 @@ void MasterServer::run_watchdog() {
     if (checkpoint_interval_ > std::chrono::milliseconds(0) &&
         (now - last_checkpoint_time_) >= checkpoint_interval_ &&
         !checkpoint_in_flight_.exchange(true)) {
-
-      checkpoint_in_flight_.store(false);
       last_checkpoint_time_ = now;
-
       asio::co_spawn(
           thread_pool_,
-          [self = shared_from_this(), now]() -> asio::awaitable<void> {
+          [self = shared_from_this()]() -> asio::awaitable<void> {
             auto res = self->state_->CreateCheckpoint();
 
             if (!res) {
@@ -217,6 +214,7 @@ void MasterServer::run_watchdog() {
               std::cout << "checkpoint creation successful " << std::endl;
             }
 
+            self->checkpoint_in_flight_.store(false);
             co_return;
           },
           asio::detached);
